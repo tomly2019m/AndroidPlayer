@@ -60,4 +60,6 @@ public class Player {
     private native int nativeSetSpeed(float speed);
     private native double nativeGetPosition();
     private native double nativeGetDuration();
+
+    public native void test();
 }
