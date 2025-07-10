@@ -45,7 +45,13 @@ export PREFIX=../ffmpeg-android/$CPU
 # FFmpeg 构建函数
 # =================================
 function build_android {
-    echo "开始配置FFmpeg编译选项..."
+    echo "开始配置FFmpeg编译选项（静态库模式）..."
+
+    # 设置编译环境变量，确保所有编译都使用-fPIC
+    export CFLAGS="-fPIC -O3"
+    export CXXFLAGS="-fPIC -O3"
+    export LDFLAGS="-fPIC"
+
     ./configure \
     --prefix=$PREFIX \
     --cross-prefix=$CROSS_PREFIX \
@@ -54,14 +60,12 @@ function build_android {
     --cpu=$CPU \
     --cc=$CC \
     --cxx=$CXX \
-    --nm=$TOOLCHAIN/$ARCH-linux-$ANDROID-nm \
-    --strip=$TOOLCHAIN/$ARCH-linux-$ANDROID-strip \
     --enable-cross-compile \
     --sysroot=$SYSROOT \
     --extra-ldexeflags=-pie \
     --enable-runtime-cpudetect \
-    --disable-static \
-    --enable-shared \
+    --enable-static \
+    --disable-shared \
     --disable-ffprobe \
     --disable-ffplay \
     --disable-ffmpeg \
@@ -69,71 +73,54 @@ function build_android {
     --disable-doc \
     --enable-avfilter \
     --enable-decoders \
-    --disable-protocols \
-    --enable-protocol=file \
-    --disable-muxers \
-    --disable-demuxers \
-    --enable-demuxer=mov,mp4,m4a,3gp,3g2,mj2 \
-    --enable-demuxer=flv \
-    --enable-demuxer=avi \
-    --enable-demuxer=matroska,webm \
-    --disable-filters \
-    --enable-filter=scale \
-    --enable-filter=fps \
-    --enable-filter=format \
-    --disable-encoders \
-    --enable-encoder=libx264 \
-    --enable-encoder=aac \
-    --disable-parsers \
-    --enable-parser=h264 \
-    --enable-parser=aac \
-    --disable-bsfs \
-    --enable-bsf=h264_mp4toannexb \
-    --enable-bsf=aac_adtstoasc
+    --extra-cflags="-fPIC -O3 -DANDROID -D__ANDROID_API__=$API" \
+    --extra-ldflags="-fPIC" \
+    --enable-pic
 
     echo "开始编译FFmpeg..."
     make -j$(nproc)  # 使用所有CPU核心进行并行编译
-    
+
     echo "开始安装FFmpeg到输出目录..."
     make install
-    
-    echo "开始合并所有so文件为libffmpeg-tlp.so..."
-    merge_so_files
-    
+
+    echo "创建单个共享库libffmpeg-tlp.so..."
+
+    # 创建lib目录（如果不存在）
+    mkdir -p $PREFIX/lib
+
+    # 将所有静态库链接为单个共享库，使用更完整的链接选项
+    $CC -shared -fPIC -Wl,--soname,libffmpeg-tlp.so \
+        -Wl,--no-undefined \
+        -Wl,--gc-sections \
+        -o $PREFIX/lib/libffmpeg-tlp.so \
+        -Wl,--whole-archive \
+        $PREFIX/lib/libavcodec.a \
+        $PREFIX/lib/libavformat.a \
+        $PREFIX/lib/libavutil.a \
+        $PREFIX/lib/libavfilter.a \
+        $PREFIX/lib/libswresample.a \
+        $PREFIX/lib/libswscale.a \
+        -Wl,--no-whole-archive \
+        -lm -lz -llog -landroid
+
+    # 清理静态库文件
+    echo "清理静态库文件..."
+    rm -f $PREFIX/lib/*.a
+
     echo "FFmpeg Android 构建完成!"
     echo "输出目录: $PREFIX"
-    echo "合并后的so文件: $PREFIX/lib/libffmpeg-tlp.so"
-}
+    echo "生成的单个so文件: $PREFIX/lib/libffmpeg-tlp.so"
 
-# =================================
-# 合并so文件函数
-# =================================
-function merge_so_files {
-    echo "正在合并所有so文件..."
-    cd $PREFIX/lib
-    
-    # 创建一个链接脚本，将所有库合并
-    $CC -shared -Wl,--whole-archive \
-        libavcodec.so \
-        libavformat.so \
-        libavutil.so \
-        libswscale.so \
-        libavfilter.so \
-        libswresample.so \
-        -Wl,--no-whole-archive \
-        -o libffmpeg-tlp.so
-    
-    echo "so文件合并完成: libffmpeg-tlp.so"
-    
-    # 显示文件大小信息
-    ls -lh libffmpeg-tlp.so
-
-    // 清理多余的文件
-    rm -f libavcodec.so libavformat.so libavutil.so libswscale.so libavfilter.so libswresample.so
+    # 显示文件信息
+    if [ -f "$PREFIX/lib/libffmpeg-tlp.so" ]; then
+        echo "libffmpeg-tlp.so 文件大小: $(du -h $PREFIX/lib/libffmpeg-tlp.so | cut -f1)"
+        echo "文件详细信息:"
+        ls -la $PREFIX/lib/libffmpeg-tlp.so
+    fi
 }
 
 # =================================
 # 开始构建
 # =================================
 echo "开始构建FFmpeg for Android (x86_64)..."
-build_android 
+build_android
