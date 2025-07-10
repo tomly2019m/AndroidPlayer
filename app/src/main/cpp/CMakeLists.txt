@@ -48,6 +48,7 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         AAudioRender.cpp
         ANWRender.cpp
         native_lib.cpp
+        player.cpp
         # 添加src目录中的所有源文件
         ${SRC_FILES}
 )

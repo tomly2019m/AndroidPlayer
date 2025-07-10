@@ -3,8 +3,15 @@
 //
 #include "demuxer/demuxer.h"
 #include "util/queue.h"
+#include "video/decoder.h"
 #include <string>
 #include <jni.h>
+#include <fstream>
+#include <memory>
+
+extern "C" {
+#include "libavcodec/avcodec.h"
+}
 
 class Player {
 public:
@@ -39,7 +46,6 @@ public:
 
 private:
     PlayerState currentState;    // 当前播放器状态
-    Demuxer* demuxer;           // 解复用器指针
     std::string dataSource;     // 数据源路径
     jobject nativeSurface;      // Android Surface对象
     JavaVM* javaVM;            // Java虚拟机指针
@@ -47,8 +53,29 @@ private:
     double duration;           // 媒体总时长
     double currentPosition;    // 当前播放位置
     
+    // 核心组件
+    std::unique_ptr<Demuxer> demuxer;                    // 解复用器
+    std::unique_ptr<VideoDecoder> videoDecoder;          // 视频解码器
+    std::unique_ptr<ThreadSafeQueue<AVPacket*>> packetQueue;  // 数据包队列
+    
+    // 输出文件
+    std::ofstream yuvFile;                               // YUV输出文件流
+    std::string yuvFilePath;                             // YUV文件路径
+    
     // 私有方法
     void setState(PlayerState state);
     int initializePlayer();    // 初始化播放器
     void cleanup();           // 清理资源
+    
+    // 回调函数
+    void onVideoPacket(AVPacket* packet);               // 视频包回调
+    void onYUVFrame(const VideoDecoder::YUVFrame& frame); // YUV帧回调
+    
+    // 队列操作
+    bool getPacketFromQueue(AVPacket** packet);         // 从队列获取数据包
+    void putPacketToQueue(AVPacket* packet);            // 向队列添加数据包
+    
+    // 文件操作
+    bool initYUVFile();                                 // 初始化YUV输出文件
+    void writeYUVFrame(const VideoDecoder::YUVFrame& frame); // 写入YUV帧到文件
 };

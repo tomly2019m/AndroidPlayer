@@ -26,7 +26,9 @@ public:
 
     // 出队（阻塞）
     T dequeue();
-
+    
+    // 非阻塞出队
+    bool tryDequeue(T& item);
 
     // 判断队列是否为空或已满
     bool empty() const;
@@ -96,6 +98,22 @@ T ThreadSafeQueue<T>::dequeue() {
 
     not_full_.notify_one();
     return item;
+}
+
+template<typename T>
+bool ThreadSafeQueue<T>::tryDequeue(T& item) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    
+    if (count_ == 0) {
+        return false;  // 队列为空
+    }
+    
+    item = std::move(buffer_[head_]);
+    head_ = (head_ + 1) % capacity_;
+    --count_;
+
+    not_full_.notify_one();
+    return true;
 }
 
 template<typename T>
