@@ -38,12 +38,18 @@ find_library(
 add_library(ffmpeg SHARED IMPORTED)
 set_target_properties(ffmpeg PROPERTIES IMPORTED_LOCATION ${ffmpeg_lib_dir}/libffmpeg-tlp.so)
 
+# 收集src目录及其子目录中的所有.cpp文件
+file(GLOB_RECURSE SRC_FILES
+        "src/**/*.cpp"
+)
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
         # List C/C++ source files with relative paths to this CMakeLists.txt.
         AAudioRender.cpp
         ANWRender.cpp
         native_lib.cpp
+        # 添加src目录中的所有源文件
+        ${SRC_FILES}
 )
 
 
