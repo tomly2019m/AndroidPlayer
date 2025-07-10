@@ -61,7 +61,7 @@ public class MainActivity extends AppCompatActivity {
 
         // 校验文件 是否可用
         //validFileExist("/sdcard/test-tlp.mp4");
-        player.test();
+        //player.test();
 
         player.setDataSource("file:/sdcard/test-tlp.mp4");
 

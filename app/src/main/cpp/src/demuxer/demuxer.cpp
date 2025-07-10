@@ -1,0 +1,286 @@
+//
+// Created by 唐良平 on 7/10/2025.
+//
+
+#include "demuxer/demuxer.h"
+#include "log.h"
+#include <chrono>
+
+// FFmpeg错误字符串转换兼容性处理
+static const char* get_error_string(int errnum) {
+    static char error_buffer[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(errnum, error_buffer, sizeof(error_buffer));
+    return error_buffer;
+}
+
+Demuxer::Demuxer()
+    : format_context_(nullptr)
+    , video_stream_index_(-1)
+    , state_(State::IDLE)
+    , should_stop_(false)
+    , should_pause_(false)
+    , video_packet_callback_(nullptr) {
+    DEFAULT_LOGD("Demuxer created");
+}
+
+Demuxer::~Demuxer() {
+    stop();
+    closeFile();
+    DEFAULT_LOGD("Demuxer destroyed");
+}
+
+bool Demuxer::openFile(const std::string& file_path) {
+    if (getState() != State::IDLE) {
+        DEFAULT_LOGE("Cannot open file when demuxer is not in IDLE state");
+        return false;
+    }
+
+    setState(State::PREPARING);
+    
+    file_path_ = file_path;
+    
+    if (!initFormatContext()) {
+        setState(State::ERROR);
+        return false;
+    }
+    
+    if (!findVideoStream()) {
+        setState(State::ERROR);
+        cleanup();
+        return false;
+    }
+    
+    setState(State::IDLE);
+    DEFAULT_LOGI("Successfully opened file: %s", file_path.c_str());
+    return true;
+}
+
+void Demuxer::closeFile() {
+    stop();
+    cleanup();
+    file_path_.clear();
+    video_stream_index_ = -1;
+    setState(State::IDLE);
+    DEFAULT_LOGI("File closed");
+}
+
+bool Demuxer::start() {
+    if (format_context_ == nullptr || video_stream_index_ == -1) {
+        DEFAULT_LOGE("Cannot start demuxer: no file opened or no video stream found");
+        return false;
+    }
+    
+    if (getState() != State::IDLE) {
+        DEFAULT_LOGE("Cannot start demuxer when not in IDLE state");
+        return false;
+    }
+    
+    should_stop_ = false;
+    should_pause_ = false;
+    
+    try {
+        demuxer_thread_ = std::make_unique<std::thread>(&Demuxer::demuxerThreadFunc, this);
+        setState(State::RUNNING);
+        DEFAULT_LOGI("Demuxer thread started");
+        return true;
+    } catch (const std::exception& e) {
+        DEFAULT_LOGE("Failed to create demuxer thread: %s", e.what());
+        setState(State::ERROR);
+        return false;
+    }
+}
+
+void Demuxer::stop() {
+    if (getState() == State::IDLE || getState() == State::STOPPED) {
+        return;
+    }
+    
+    should_stop_ = true;
+    
+    // 唤醒可能正在等待的暂停状态
+    if (should_pause_) {
+        should_pause_ = false;
+        pause_cv_.notify_all();
+    }
+    
+    if (demuxer_thread_ && demuxer_thread_->joinable()) {
+        demuxer_thread_->join();
+        demuxer_thread_.reset();
+    }
+    
+    setState(State::STOPPED);
+    DEFAULT_LOGI("Demuxer stopped");
+}
+
+void Demuxer::pause() {
+    if (getState() == State::RUNNING) {
+        should_pause_ = true;
+        setState(State::PAUSED);
+        DEFAULT_LOGI("Demuxer paused");
+    }
+}
+
+void Demuxer::resume() {
+    if (getState() == State::PAUSED) {
+        should_pause_ = false;
+        setState(State::RUNNING);
+        pause_cv_.notify_all();
+        DEFAULT_LOGI("Demuxer resumed");
+    }
+}
+
+Demuxer::State Demuxer::getState() const {
+    return state_.load();
+}
+
+bool Demuxer::isRunning() const {
+    State current_state = getState();
+    return current_state == State::RUNNING || current_state == State::PAUSED;
+}
+
+void Demuxer::setVideoPacketCallback(VideoPacketCallback callback) {
+    video_packet_callback_ = std::move(callback);
+    DEFAULT_LOGD("Video packet callback set");
+}
+
+int Demuxer::getVideoStreamIndex() const {
+    return video_stream_index_;
+}
+
+AVCodecParameters* Demuxer::getVideoCodecParameters() const {
+    if (format_context_ == nullptr || video_stream_index_ == -1) {
+        return nullptr;
+    }
+    return format_context_->streams[video_stream_index_]->codecpar;
+}
+
+int64_t Demuxer::getDurationMs() const {
+    if (format_context_ == nullptr || format_context_->duration == AV_NOPTS_VALUE) {
+        return -1;
+    }
+    return format_context_->duration / 1000; // 转换为毫秒
+}
+
+void Demuxer::demuxerThreadFunc() {
+    DEFAULT_LOGI("Demuxer thread started");
+    
+    AVPacket* packet = av_packet_alloc();
+    if (!packet) {
+        DEFAULT_LOGE("Failed to allocate packet");
+        setState(State::ERROR);
+        return;
+    }
+    
+    while (!should_stop_) {
+        // 处理暂停状态
+        if (should_pause_) {
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
+            if (should_stop_) {
+                break;
+            }
+        }
+        
+        // 读取数据包
+        int ret = av_read_frame(format_context_, packet);
+        if (ret < 0) {
+            if (ret == AVERROR_EOF) {
+                DEFAULT_LOGI("Reached end of file");
+            } else {
+                DEFAULT_LOGE("Error reading frame: %s", get_error_string(ret));
+                setState(State::ERROR);
+            }
+            break;
+        }
+        
+        // 只处理视频包
+        if (packet->stream_index == video_stream_index_) {
+            // 如果设置了回调函数，调用回调函数
+            if (video_packet_callback_) {
+                video_packet_callback_(packet);
+            }
+            
+            // TODO: 这里将来会把包放入队列缓冲器
+            // queue_->enqueue(packet);
+            
+            DEFAULT_LOGI("Read video packet: pts=%lld, dts=%lld, size=%d",
+                 packet->pts, packet->dts, packet->size);
+        }
+        
+        av_packet_unref(packet);
+        
+        // 添加小延时避免过度消耗CPU
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    
+    av_packet_free(&packet);
+    DEFAULT_LOGI("Demuxer thread finished");
+}
+
+bool Demuxer::initFormatContext() {
+    // 分配格式上下文
+    format_context_ = avformat_alloc_context();
+    if (!format_context_) {
+        DEFAULT_LOGE("Failed to allocate format context");
+        return false;
+    }
+    
+    // 打开输入文件
+    int ret = avformat_open_input(&format_context_, file_path_.c_str(), nullptr, nullptr);
+    if (ret < 0) {
+        DEFAULT_LOGE("Failed to open input file '%s': %s", file_path_.c_str(), get_error_string(ret));
+        avformat_free_context(format_context_);
+        format_context_ = nullptr;
+        return false;
+    }
+    
+    // 查找流信息
+    ret = avformat_find_stream_info(format_context_, nullptr);
+    if (ret < 0) {
+        DEFAULT_LOGE("Failed to find stream info: %s", get_error_string(ret));
+        avformat_close_input(&format_context_);
+        return false;
+    }
+    
+    // 打印媒体信息（调试用）
+    av_dump_format(format_context_, 0, file_path_.c_str(), 0);
+    
+    return true;
+}
+
+bool Demuxer::findVideoStream() {
+    video_stream_index_ = -1;
+    
+    for (unsigned int i = 0; i < format_context_->nb_streams; i++) {
+        if (format_context_->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            video_stream_index_ = i;
+            break;
+        }
+    }
+    
+    if (video_stream_index_ == -1) {
+        DEFAULT_LOGE("No video stream found in file");
+        return false;
+    }
+    
+    AVStream* video_stream = format_context_->streams[video_stream_index_];
+    DEFAULT_LOGI("Found video stream at index %d", video_stream_index_);
+    DEFAULT_LOGI("Video codec: %s", avcodec_get_name(video_stream->codecpar->codec_id));
+    DEFAULT_LOGI("Video resolution: %dx%d", video_stream->codecpar->width, video_stream->codecpar->height);
+    
+    return true;
+}
+
+void Demuxer::cleanup() {
+    if (format_context_) {
+        avformat_close_input(&format_context_);
+        format_context_ = nullptr;
+    }
+}
+
+void Demuxer::setState(State new_state) {
+    State old_state = state_.exchange(new_state);
+    if (old_state != new_state) {
+        DEFAULT_LOGD("Demuxer state changed: %d -> %d", static_cast<int>(old_state), static_cast<int>(new_state));
+    }
+}

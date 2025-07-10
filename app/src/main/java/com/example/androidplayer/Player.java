@@ -61,5 +61,6 @@ public class Player {
     private native double nativeGetPosition();
     private native double nativeGetDuration();
 
-    public native void test();
+    // 测试线程安全队列
+    //public native void test();
 }

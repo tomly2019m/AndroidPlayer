@@ -164,3 +164,78 @@ template class ThreadSafeQueue<int>;
 **更好的解决方案**
 
 把`queue.cpp`实现放在`queue.h`中这样就不用再`queue.cpp`中显示指定模板实例化了。 这和STL的设计方法是一致的，STL也是把模板和实现放在了一起。
+
+#### 测试结果
+
+![image-20250710132238935](Readme.assets/image-20250710132238935.png)
+
+logcat中正确打印了测试值。
+
+#### 解复用器demuxer类的的设计和实现
+
+##### 设计思路
+
+解复用器(`Demuxer`)是视频播放器的核心组件之一，负责从媒体文件中分离出视频流数据包。本项目中解复用器采用**独立线程+生产者模式**的设计：
+
+- **独立线程运行**：解复用器在专门的线程中持续工作，不阻塞主线程和UI
+- **生产者角色**：专门负责读取和生产视频数据包，为后续的解码器提供数据源
+- **状态机管理**：使用完整的状态机控制解复用器的生命周期
+- **队列缓冲**：预留队列缓冲器接口，实现与解码器的异步数据传输
+
+##### 核心架构
+
+```
+MediaFile → Demuxer Thread → Video Packets → Queue Buffer → Decoder
+           (Producer)                        (Consumer)
+```
+
+##### 核心接口
+
+```cpp
+class Demuxer {
+public:
+    // 文件操作
+    bool openFile(const std::string& file_path);
+    void closeFile();
+    
+    // 线程控制
+    bool start();           // 启动解复用线程
+    void stop();            // 停止线程
+    void pause();           // 暂停读取
+    void resume();          // 恢复读取
+    
+    // 状态查询
+    State getState() const;
+    bool isRunning() const;
+    
+    // 信息获取
+    int getVideoStreamIndex() const;
+    AVCodecParameters* getVideoCodecParameters() const;
+    int64_t getDurationMs() const;
+    
+    // 数据输出（预留接口）
+    void setVideoPacketCallback(VideoPacketCallback callback);
+};
+```
+
+##### 实现细节
+
+1. **线程主循环**(`demuxerThreadFunc`)：
+   - 检查暂停状态，使用条件变量等待
+   - 调用`av_read_frame`读取数据包
+   - 过滤非视频包，只处理视频流（目前只考虑视频流）
+   - 通过回调函数输出视频包（预留队列缓冲器接口，之后可用再别的模块中添加）
+   - 处理文件结束和错误情况
+2. **资源管理**：
+   - 构造函数初始化所有成员变量
+   - 析构函数自动调用`stop()`和`closeFile()`
+   - `cleanup()`方法负责释放FFmpeg资源
+3. **扩展性设计**：
+   - `VideoPacketCallback`回调类型为`std::function<void(AVPacket*)>`
+   - 在TODO注释处预留队列缓冲器连接点
+   - 支持后续添加音频流处理
+
+
+
+
+
