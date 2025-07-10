@@ -327,7 +327,92 @@ class VideoDecoder {
 ##### 设计思路
 解码器从外部队列中获取packet 并解码为YUV格式的视频帧 然后将视频帧放入一个新的缓冲区，以供渲染器使用
 
+#### Player解码流程实现
 
+Player作为核心控制器，整合了Demuxer、VideoDecoder和ThreadSafeQueue，实现了完整的**双线程解码流程**并自动保存YUV数据到文件。
 
+##### 完整架构流程
+```
+MediaFile → Demuxer Thread → ThreadSafeQueue<AVPacket*> → VideoDecoder Thread → YUV File
+           (生产者)                                     (消费者)        (/sdcard/test-tlp.yuv)
+```
 
+##### 核心实现流程
+
+**1. 初始化阶段 (`initializePlayer`)**
+```cpp
+// 创建线程安全数据包队列
+packetQueue = std::make_unique<ThreadSafeQueue<AVPacket*>>(100);
+
+// 初始化解复用器
+demuxer->openFile(dataSource);
+demuxer->setVideoPacketCallback([this](AVPacket* packet) {
+    this->onVideoPacket(packet);  // 数据包放入队列
+});
+
+// 初始化解码器
+videoDecoder->init(codecpar);
+videoDecoder->setPacketGetCallback([this](AVPacket** packet) -> bool {
+    return this->getPacketFromQueue(packet);  // 从队列获取数据包
+});
+videoDecoder->setYUVFrameCallback([this](const YUVFrame& frame) {
+    this->onYUVFrame(frame);  // 保存YUV帧到文件
+});
+```
+
+**2. 播放启动 (`play`)**
+```cpp
+// 启动解复用线程
+demuxer->start();  // 开始读取视频文件
+
+// 启动解码线程  
+videoDecoder->start();  // 开始解码处理
+```
+
+**3. 数据流处理**
+
+- **生产者流程**（解复用线程）：
+  ```
+  av_read_frame() → AVPacket → onVideoPacket() → av_packet_ref() → packetQueue->enqueue()
+  ```
+
+- **消费者流程**（解码线程）：
+  ```
+  packetQueue->tryDequeue() → avcodec_send_packet() → avcodec_receive_frame() → 
+  sws_scale() → YUVFrame → onYUVFrame() → writeYUVFrame()
+  ```
+
+**4. YUV文件写入**
+```cpp
+void writeYUVFrame(const YUVFrame& frame) {
+    // 按YUV420P格式写入：Y分量 + U分量 + V分量
+    // Y: width × height
+    // U: (width/2) × (height/2) 
+    // V: (width/2) × (height/2)
+    
+    for (int i = 0; i < frame.height; i++) {
+        yuvFile.write(frame.y_data + i * frame.y_linesize, frame.width);
+    }
+    // ... U和V分量写入
+}
+```
+
+##### 关键特性
+
+- **双线程并行**：解复用和解码完全异步，提高处理效率
+- **线程安全队列**：使用`tryDequeue()`非阻塞方式避免死锁
+- **内存管理**：`av_packet_ref()`复制数据包，`av_packet_free()`自动释放
+- **格式转换**：任意输入格式 → YUV420P标准输出
+- **文件自动保存**：解码后的YUV数据直接写入SD卡
+- **状态同步**：支持play/pause/stop完整生命周期控制
+
+##### 使用效果
+
+运行后会在`/sdcard/test-tlp.yuv`生成标准YUV420P文件，将生成的YUV文件上传到虚拟机内，使用工具播放验证：
+```bash
+# 使用ffplay播放YUV文件
+ffplay -f rawvideo -pixel_format yuv420p -video_size 1024x436 test-tlp.yuv
+```
+
+<video src="Readme.assets/QQ2025710-153958-HD.mp4"></video>
 
