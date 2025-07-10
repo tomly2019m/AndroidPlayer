@@ -36,7 +36,7 @@ find_library(
 )
 
 add_library(ffmpeg SHARED IMPORTED)
-set_target_properties(ffmpeg PROPERTIES IMPORTED_LOCATION ${ffmpeg_lib_dir}/libffmpeg.so)
+set_target_properties(ffmpeg PROPERTIES IMPORTED_LOCATION ${ffmpeg_lib_dir}/libffmpeg-tlp.so)
 
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
