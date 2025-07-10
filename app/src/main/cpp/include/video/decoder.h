@@ -16,11 +16,13 @@ extern "C" {
 #include "libavcodec/avcodec.h"
 #include "libavutil/avutil.h"
 #include "libavutil/frame.h"
+#include "libswscale/swscale.h"
+#include "libavutil/imgutils.h"
 }
 
 /**
- * 视频解码器类 - 负责解码视频包为视频帧
- * 运行在独立线程中，从外部队列消费视频包并输出解码后的帧
+ * 视频解码器类 - 负责解码视频包为YUV格式帧
+ * 运行在独立线程中，从外部队列消费视频包并输出YUV格式的解码帧
  */
 class VideoDecoder {
 public:
@@ -35,8 +37,25 @@ public:
         ERROR           // 错误状态
     };
 
-    // 视频帧回调函数类型（输出给渲染器）
-    using VideoFrameCallback = std::function<void(AVFrame*)>;
+    // YUV帧数据结构
+    struct YUVFrame {
+        uint8_t* y_data;        // Y分量数据
+        uint8_t* u_data;        // U分量数据
+        uint8_t* v_data;        // V分量数据
+        int y_linesize;         // Y分量行大小
+        int u_linesize;         // U分量行大小
+        int v_linesize;         // V分量行大小
+        int width;              // 视频宽度
+        int height;             // 视频高度
+        int64_t pts;            // 时间戳
+        
+        YUVFrame() : y_data(nullptr), u_data(nullptr), v_data(nullptr),
+                    y_linesize(0), u_linesize(0), v_linesize(0),
+                    width(0), height(0), pts(0) {}
+    };
+
+    // YUV帧回调函数类型（输出给渲染器）
+    using YUVFrameCallback = std::function<void(const YUVFrame&)>;
     
     // 数据包获取回调函数类型（从外部队列获取packet）
     // 返回值：true表示成功获取到packet，false表示队列为空或需要等待
@@ -53,9 +72,11 @@ public:
     /**
      * 初始化解码器
      * @param codecpar 编解码器参数（从Demuxer获取）
+     * @param target_width 目标宽度（0表示使用原始宽度）
+     * @param target_height 目标高度（0表示使用原始高度）
      * @return 是否成功初始化
      */
-    bool init(AVCodecParameters* codecpar);
+    bool init(AVCodecParameters* codecpar, int target_width = 0, int target_height = 0);
 
     /**
      * 启动解码线程
@@ -96,10 +117,10 @@ public:
     bool isRunning() const;
 
     /**
-     * 设置视频帧输出回调（输出给渲染器）
+     * 设置YUV帧输出回调（输出给渲染器）
      * @param callback 回调函数
      */
-    void setVideoFrameCallback(VideoFrameCallback callback);
+    void setYUVFrameCallback(YUVFrameCallback callback);
 
     /**
      * 设置数据包获取回调（从外部队列获取packet）
@@ -113,6 +134,8 @@ public:
     std::string getCodecName() const;
     int getWidth() const;
     int getHeight() const;
+    int getTargetWidth() const;
+    int getTargetHeight() const;
     AVPixelFormat getPixelFormat() const;
 
     /**
@@ -135,6 +158,18 @@ private:
     bool initCodecContext(AVCodecParameters* codecpar);
 
     /**
+     * 初始化图像转换上下文
+     * @return 是否成功
+     */
+    bool initSwsContext();
+
+    /**
+     * 分配YUV输出缓冲区
+     * @return 是否成功
+     */
+    bool allocateYUVBuffer();
+
+    /**
      * 解码单个数据包
      * @param packet 输入数据包
      * @return 解码是否成功
@@ -142,15 +177,27 @@ private:
     bool decodePacket(AVPacket* packet);
 
     /**
-     * 接收解码后的帧
+     * 接收解码后的帧并转换为YUV
      * @return 是否还有更多帧
      */
     bool receiveFrames();
 
     /**
+     * 转换帧格式为YUV420P
+     * @param src_frame 源帧
+     * @return 是否转换成功
+     */
+    bool convertToYUV(AVFrame* src_frame);
+
+    /**
      * 清理资源
      */
     void cleanup();
+
+    /**
+     * 清理转换相关资源
+     */
+    void cleanupSwsContext();
 
     /**
      * 设置状态
@@ -170,6 +217,16 @@ private:
     const AVCodec* codec_;                      // 解码器
     AVCodecContext* codec_context_;             // 解码器上下文
     AVFrame* frame_;                           // 解码输出帧
+    AVFrame* yuv_frame_;                       // YUV输出帧
+    
+    // 图像转换相关
+    SwsContext* sws_context_;                  // 图像转换上下文
+    uint8_t* yuv_buffer_;                      // YUV数据缓冲区
+    int yuv_buffer_size_;                      // YUV缓冲区大小
+    
+    // 目标尺寸
+    int target_width_;                         // 目标宽度
+    int target_height_;                        // 目标高度
 
     // 线程控制
     std::unique_ptr<std::thread> decoder_thread_;   // 解码线程
@@ -179,7 +236,7 @@ private:
     std::atomic<bool> should_flush_;                // 刷新标志
 
     // 回调函数
-    VideoFrameCallback video_frame_callback_;       // 帧输出回调
+    YUVFrameCallback yuv_frame_callback_;           // YUV帧输出回调
     PacketGetCallback packet_get_callback_;         // 数据包获取回调
 
     // 线程同步

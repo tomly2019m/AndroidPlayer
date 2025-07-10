@@ -294,6 +294,40 @@ Java_com_example_androidplayer_Player_nativePlay(JNIEnv *env, jobject thiz, jstr
 
 
 
+#### 解码器模块的设计
+
+VideoDecoder采用**独立线程+消费者模式+YUV输出**的设计，负责将视频数据包解码为标准YUV格式：
+
+##### 核心架构
+```
+外部PacketQueue → VideoDecoder Thread → YUV420P Frames → 渲染器
+              (消费者)                 (生产者)
+```
+
+##### 头文件核心设计
+```cpp
+class VideoDecoder {
+    enum class State { IDLE, PREPARING, RUNNING, PAUSED, STOPPED, FLUSHING, ERROR };
+    
+    // YUV帧输出结构
+    struct YUVFrame {
+        uint8_t* y_data, *u_data, *v_data;  // YUV分量数据
+        int y_linesize, u_linesize, v_linesize;  // 行大小
+        int width, height;  // 尺寸
+        int64_t pts;       // 时间戳
+    };
+    
+    // 核心方法
+    bool init(AVCodecParameters* codecpar, int target_width=0, int target_height=0);
+    void setPacketGetCallback(PacketGetCallback callback);  // 从外部队列获取数据包
+    void setYUVFrameCallback(YUVFrameCallback callback);    // 输出YUV帧
+};
+```
+
+##### 设计思路
+解码器从外部队列中获取packet 并解码为YUV格式的视频帧 然后将视频帧放入一个新的缓冲区，以供渲染器使用
+
+
 
 
 

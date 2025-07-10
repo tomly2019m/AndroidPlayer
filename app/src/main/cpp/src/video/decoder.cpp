@@ -14,12 +14,18 @@ VideoDecoder::VideoDecoder()
     : codec_(nullptr)
     , codec_context_(nullptr)
     , frame_(nullptr)
+    , yuv_frame_(nullptr)
+    , sws_context_(nullptr)
+    , yuv_buffer_(nullptr)
+    , yuv_buffer_size_(0)
+    , target_width_(0)
+    , target_height_(0)
     , decoder_thread_(nullptr)
     , state_(State::IDLE)
     , should_stop_(false)
     , should_pause_(false)
     , should_flush_(false)
-    , video_frame_callback_(nullptr)
+    , yuv_frame_callback_(nullptr)
     , packet_get_callback_(nullptr)
     , decoded_frame_count_(0)
     , dropped_frame_count_(0) {
@@ -34,7 +40,7 @@ VideoDecoder::~VideoDecoder() {
 }
 
 // 初始化解码器
-bool VideoDecoder::init(AVCodecParameters* codecpar) {
+bool VideoDecoder::init(AVCodecParameters* codecpar, int target_width, int target_height) {
     LOGI(TAG, "Initializing VideoDecoder");
     
     if (codecpar == nullptr) {
@@ -50,6 +56,10 @@ bool VideoDecoder::init(AVCodecParameters* codecpar) {
     
     setState(State::PREPARING);
     
+    // 设置目标尺寸
+    target_width_ = target_width > 0 ? target_width : codecpar->width;
+    target_height_ = target_height > 0 ? target_height : codecpar->height;
+    
     if (!initCodecContext(codecpar)) {
         LOGE(TAG, "Failed to initialize codec context");
         setState(State::ERROR);
@@ -64,10 +74,33 @@ bool VideoDecoder::init(AVCodecParameters* codecpar) {
         return false;
     }
     
+    // 分配YUV输出帧
+    yuv_frame_ = av_frame_alloc();
+    if (!yuv_frame_) {
+        LOGE(TAG, "Failed to allocate YUV frame");
+        setState(State::ERROR);
+        return false;
+    }
+    
+    // 初始化图像转换上下文
+    if (!initSwsContext()) {
+        LOGE(TAG, "Failed to initialize sws context");
+        setState(State::ERROR);
+        return false;
+    }
+    
+    // 分配YUV缓冲区
+    if (!allocateYUVBuffer()) {
+        LOGE(TAG, "Failed to allocate YUV buffer");
+        setState(State::ERROR);
+        return false;
+    }
+    
     setState(State::IDLE);
     LOGI(TAG, "VideoDecoder initialized successfully");
-    LOGI(TAG, "Codec: %s, Size: %dx%d, Pixel Format: %d", 
-         codec_->name, codec_context_->width, codec_context_->height, codec_context_->pix_fmt);
+    LOGI(TAG, "Codec: %s, Original Size: %dx%d, Target Size: %dx%d, Pixel Format: %d", 
+         codec_->name, codec_context_->width, codec_context_->height, 
+         target_width_, target_height_, codec_context_->pix_fmt);
     
     return true;
 }
@@ -180,10 +213,10 @@ bool VideoDecoder::isRunning() const {
     return current_state == State::RUNNING || current_state == State::PAUSED || current_state == State::FLUSHING;
 }
 
-// 设置视频帧输出回调
-void VideoDecoder::setVideoFrameCallback(VideoFrameCallback callback) {
-    video_frame_callback_ = callback;
-    LOGI(TAG, "Video frame callback set");
+// 设置YUV帧输出回调
+void VideoDecoder::setYUVFrameCallback(YUVFrameCallback callback) {
+    yuv_frame_callback_ = callback;
+    LOGI(TAG, "YUV frame callback set");
 }
 
 // 设置数据包获取回调
@@ -214,6 +247,16 @@ int VideoDecoder::getHeight() const {
         return codec_context_->height;
     }
     return 0;
+}
+
+// 获取目标宽度
+int VideoDecoder::getTargetWidth() const {
+    return target_width_;
+}
+
+// 获取目标高度
+int VideoDecoder::getTargetHeight() const {
+    return target_height_;
 }
 
 // 获取像素格式
@@ -265,7 +308,7 @@ void VideoDecoder::decoderThreadFunc() {
         
         // 解码数据包
         if (packet && decodePacket(packet)) {
-            // 接收解码后的帧
+            // 接收解码后的帧并转换为YUV
             receiveFrames();
         }
     }
@@ -306,6 +349,62 @@ bool VideoDecoder::initCodecContext(AVCodecParameters* codecpar) {
     return true;
 }
 
+// 初始化图像转换上下文
+bool VideoDecoder::initSwsContext() {
+    // 创建转换上下文：将任意格式转换为YUV420P
+    sws_context_ = sws_getContext(
+        codec_context_->width, codec_context_->height, codec_context_->pix_fmt,
+        target_width_, target_height_, AV_PIX_FMT_YUV420P,
+        SWS_BILINEAR, nullptr, nullptr, nullptr
+    );
+    
+    if (!sws_context_) {
+        LOGE(TAG, "Could not create sws context");
+        return false;
+    }
+    
+    LOGI(TAG, "SWS context created: %dx%d (%d) -> %dx%d (YUV420P)", 
+         codec_context_->width, codec_context_->height, codec_context_->pix_fmt,
+         target_width_, target_height_);
+    
+    return true;
+}
+
+// 分配YUV输出缓冲区
+bool VideoDecoder::allocateYUVBuffer() {
+    // 计算YUV420P格式所需的缓冲区大小
+    yuv_buffer_size_ = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, target_width_, target_height_, 1);
+    if (yuv_buffer_size_ < 0) {
+        LOGE(TAG, "Could not get buffer size for YUV format");
+        return false;
+    }
+    
+    // 分配缓冲区
+    yuv_buffer_ = (uint8_t*)av_malloc(yuv_buffer_size_);
+    if (!yuv_buffer_) {
+        LOGE(TAG, "Could not allocate YUV buffer");
+        return false;
+    }
+    
+    // 设置YUV帧的数据指针和行大小
+    int ret = av_image_fill_arrays(yuv_frame_->data, yuv_frame_->linesize,
+                                   yuv_buffer_, AV_PIX_FMT_YUV420P,
+                                   target_width_, target_height_, 1);
+    if (ret < 0) {
+        LOGE(TAG, "Could not fill arrays for YUV frame: %s", av_err2str(ret));
+        return false;
+    }
+    
+    // 设置YUV帧属性
+    yuv_frame_->width = target_width_;
+    yuv_frame_->height = target_height_;
+    yuv_frame_->format = AV_PIX_FMT_YUV420P;
+    
+    LOGI(TAG, "YUV buffer allocated: %d bytes for %dx%d", yuv_buffer_size_, target_width_, target_height_);
+    
+    return true;
+}
+
 // 解码单个数据包
 bool VideoDecoder::decodePacket(AVPacket* packet) {
     if (!packet || !codec_context_) {
@@ -328,7 +427,7 @@ bool VideoDecoder::decodePacket(AVPacket* packet) {
     return true;
 }
 
-// 接收解码后的帧
+// 接收解码后的帧并转换为YUV
 bool VideoDecoder::receiveFrames() {
     if (!codec_context_ || !frame_) {
         return false;
@@ -350,9 +449,26 @@ bool VideoDecoder::receiveFrames() {
         received_frame = true;
         decoded_frame_count_++;
         
-        // 输出帧给渲染器
-        if (video_frame_callback_) {
-            video_frame_callback_(frame_);
+        // 转换为YUV格式并输出
+        if (convertToYUV(frame_)) {
+            // 输出YUV帧给渲染器
+            if (yuv_frame_callback_) {
+                YUVFrame yuv_data;
+                yuv_data.y_data = yuv_frame_->data[0];
+                yuv_data.u_data = yuv_frame_->data[1];
+                yuv_data.v_data = yuv_frame_->data[2];
+                yuv_data.y_linesize = yuv_frame_->linesize[0];
+                yuv_data.u_linesize = yuv_frame_->linesize[1];
+                yuv_data.v_linesize = yuv_frame_->linesize[2];
+                yuv_data.width = target_width_;
+                yuv_data.height = target_height_;
+                yuv_data.pts = frame_->pts;
+                
+                yuv_frame_callback_(yuv_data);
+            }
+        } else {
+            dropped_frame_count_++;
+            LOGW(TAG, "Failed to convert frame to YUV, frame dropped");
         }
         
         // 清理帧数据
@@ -362,8 +478,44 @@ bool VideoDecoder::receiveFrames() {
     return received_frame;
 }
 
+// 转换帧格式为YUV420P
+bool VideoDecoder::convertToYUV(AVFrame* src_frame) {
+    if (!src_frame || !sws_context_ || !yuv_frame_) {
+        return false;
+    }
+    
+    // 执行格式转换
+    int ret = sws_scale(sws_context_,
+                        (const uint8_t* const*)src_frame->data, src_frame->linesize,
+                        0, codec_context_->height,
+                        yuv_frame_->data, yuv_frame_->linesize);
+    
+    if (ret < 0) {
+        LOGE(TAG, "Error during sws_scale: %s", av_err2str(ret));
+        return false;
+    }
+    
+    // 复制时间戳
+    yuv_frame_->pts = src_frame->pts;
+    
+    return true;
+}
+
 // 清理资源
 void VideoDecoder::cleanup() {
+    cleanupSwsContext();
+    
+    if (yuv_buffer_) {
+        av_free(yuv_buffer_);
+        yuv_buffer_ = nullptr;
+        yuv_buffer_size_ = 0;
+    }
+    
+    if (yuv_frame_) {
+        av_frame_free(&yuv_frame_);
+        yuv_frame_ = nullptr;
+    }
+    
     if (frame_) {
         av_frame_free(&frame_);
         frame_ = nullptr;
@@ -377,6 +529,15 @@ void VideoDecoder::cleanup() {
     
     codec_ = nullptr;
     LOGI(TAG, "VideoDecoder resources cleaned up");
+}
+
+// 清理转换相关资源
+void VideoDecoder::cleanupSwsContext() {
+    if (sws_context_) {
+        sws_freeContext(sws_context_);
+        sws_context_ = nullptr;
+        LOGI(TAG, "SWS context freed");
+    }
 }
 
 // 设置状态
