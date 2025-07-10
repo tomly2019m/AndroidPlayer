@@ -75,7 +75,19 @@ function build_android {
     --enable-decoders \
     --extra-cflags="-fPIC -O3 -DANDROID -D__ANDROID_API__=$API" \
     --extra-ldflags="-fPIC" \
-    --enable-pic
+    --enable-pic \
+    --disable-asm \
+    --disable-mmx \
+    --disable-mmxext \
+    --disable-sse \
+    --disable-sse2 \
+    --disable-sse3 \
+    --disable-ssse3 \
+    --disable-sse4 \
+    --disable-sse42 \
+    --disable-avx \
+    --disable-avx2 \
+    --disable-inline-asm
 
     echo "开始编译FFmpeg..."
     make -j$(nproc)  # 使用所有CPU核心进行并行编译
