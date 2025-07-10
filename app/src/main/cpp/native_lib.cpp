@@ -5,5 +5,150 @@
 #include "util/queue.h"
 #include <jni.h>
 #include "log.h"
+#include "player.h"
 
+#define TAG "NativeLib"
 
+// 辅助函数：从Java对象获取Player实例
+static Player* getPlayerFromJava(JNIEnv* env, jobject thiz) {
+    jclass clazz = env->GetObjectClass(thiz);
+    jfieldID field = env->GetFieldID(clazz, "nativeContext", "J");
+    if (field == nullptr) {
+        LOGE(TAG, "Failed to get nativeContext field");
+        return nullptr;
+    }
+    
+    jlong ptr = env->GetLongField(thiz, field);
+    return reinterpret_cast<Player*>(ptr);
+}
+
+// 辅助函数：将Player实例设置到Java对象
+static void setPlayerToJava(JNIEnv* env, jobject thiz, Player* player) {
+    jclass clazz = env->GetObjectClass(thiz);
+    jfieldID field = env->GetFieldID(clazz, "nativeContext", "J");
+    if (field == nullptr) {
+        LOGE(TAG, "Failed to get nativeContext field");
+        return;
+    }
+    
+    env->SetLongField(thiz, field, reinterpret_cast<jlong>(player));
+}
+
+// 辅助函数：将jstring转换为C++字符串
+static std::string jstringToString(JNIEnv* env, jstring jstr) {
+    if (jstr == nullptr) {
+        return "";
+    }
+    
+    const char* chars = env->GetStringUTFChars(jstr, nullptr);
+    std::string result(chars);
+    env->ReleaseStringUTFChars(jstr, chars);
+    return result;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativePlay(JNIEnv *env, jobject thiz, jstring file,
+                                                 jobject surface) {
+    LOGI(TAG, "nativePlay called");
+    
+    // 1. 获取或创建Player实例
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGI(TAG, "Creating new Player instance");
+        player = new Player();
+        setPlayerToJava(env, thiz, player);
+    }
+    
+    // 2. 转换文件路径
+    std::string filePath = jstringToString(env, file);
+    if (filePath.empty()) {
+        LOGE(TAG, "File path is empty");
+        return -1;
+    }
+    LOGI(TAG, "Playing file: %s", filePath.c_str());
+    
+    // 3. 设置数据源
+    if (player->setDataSource(filePath) != 0) {
+        LOGE(TAG, "Failed to set data source");
+        return -2;
+    }
+    
+    // 4. 设置渲染表面（如果提供）
+    if (surface != nullptr) {
+        if (player->setSurface(env, surface) != 0) {
+            LOGE(TAG, "Failed to set surface");
+            return -3;
+        }
+    } else {
+        LOGW(TAG, "Surface is null - audio only playback");
+    }
+    
+    // 5. 开始播放
+    int result = player->play();
+    if (result != 0) {
+        LOGE(TAG, "Failed to start playback");
+        return -4;
+    }
+    
+    LOGI(TAG, "nativePlay completed successfully");
+    return 0;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_example_androidplayer_Player_nativePause(JNIEnv *env, jobject thiz, jboolean p) {
+    LOGI(TAG, "nativePause called with param: %s", p ? "true" : "false");
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return;
+    }
+    
+    if (p) {
+        // 暂停播放
+        player->pause();
+    } else {
+        // 恢复播放
+        player->play();
+    }
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeStop(JNIEnv *env, jobject thiz) {
+    LOGI(TAG, "nativeStop called");
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+    
+    return player->stop();
+}
+
+extern "C"
+JNIEXPORT jdouble JNICALL
+Java_com_example_androidplayer_Player_nativeGetDuration(JNIEnv *env, jobject thiz) {
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return 0.0;
+    }
+    
+    return player->getDuration();
+}
+
+extern "C"
+JNIEXPORT jdouble JNICALL
+Java_com_example_androidplayer_Player_nativeGetPosition(JNIEnv *env, jobject thiz) {
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return 0.0;
+    }
+    
+    return player->getPosition();
+}

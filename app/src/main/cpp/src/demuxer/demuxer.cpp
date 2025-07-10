@@ -170,7 +170,7 @@ void Demuxer::demuxerThreadFunc() {
         setState(State::ERROR);
         return;
     }
-    
+
     while (!should_stop_) {
         // 处理暂停状态
         if (should_pause_) {
