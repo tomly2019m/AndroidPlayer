@@ -4,6 +4,10 @@
 
 ### day1
 
+#### 整体流程图
+
+![AD58D32B0E9A13546094667BFD9BE43E](Readme.assets/AD58D32B0E9A13546094667BFD9BE43E.png)
+
 #### 交叉编译libffmpeg-tlp.so文件
 
 思路是先将所有的库编译成.a静态库 然后链接成so动态库  编译脚本在根目录下的`script`中，名字为`buildx86_64.sh`。

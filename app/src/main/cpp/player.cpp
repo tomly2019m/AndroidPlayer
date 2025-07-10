@@ -237,6 +237,7 @@ int Player::stop() {
     // 清空队列
     if (packetQueue) {
         AVPacket* packet = nullptr;
+        // 使用非阻塞方式清空队列
         while (packetQueue->tryDequeue(packet)) {
             if (packet) {
                 av_packet_free(&packet);
