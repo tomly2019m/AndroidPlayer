@@ -1,5 +1,195 @@
 # note：本人使用的是android studio的虚拟安卓 架构是x86_64 无法直接在真机上运行
 
+### day2
+
+#### 解复用器音频扩展设计与实现
+
+##### 扩展背景
+
+在Day1中，我们实现了基础的解复用器(`Demuxer`)，但该版本只支持视频流的解复用处理。实际的媒体文件通常包含视频流和音频流，为了构建完整的媒体播放器，需要扩展解复用器以同时支持音频和视频流的处理。
+
+##### 设计目标
+
+- **双流支持**：同时处理视频和音频流
+- **对称设计**：音频处理逻辑与现有视频处理保持一致
+- **回调分发**：通过独立的回调函数分别处理音频和视频包
+
+##### 核心扩展内容
+
+**1. 头文件扩展 (`demuxer.h`)**
+
+在原有视频处理基础上，对称地添加了音频处理相关接口：
+
+```cpp
+class Demuxer {
+public:
+    // 新增音频包回调函数类型
+    using AudioPacketCallback = std::function<void(AVPacket*)>;
+    
+    // 新增音频相关公共方法
+    void setAudioPacketCallback(AudioPacketCallback callback);  // 设置音频包回调
+    int getAudioStreamIndex() const;                            // 获取音频流索引
+    AVCodecParameters* getAudioCodecParameters() const;        // 获取音频编解码器参数
+    bool hasAudioStream() const;                               // 检查是否有音频流
+    bool hasVideoStream() const;                               // 检查是否有视频流（新增便利方法）
+
+private:
+    // 新增音频相关私有方法
+    bool findAudioStream();                                    // 查找音频流
+    
+    // 新增成员变量
+    int audio_stream_index_;                                   // 音频流索引
+    AudioPacketCallback audio_packet_callback_;               // 音频包回调函数
+};
+```
+
+**2. 实现文件扩展 (`demuxer.cpp`)**
+
+**构造函数更新**：
+```cpp
+Demuxer::Demuxer()
+    : format_context_(nullptr)
+    , video_stream_index_(-1)
+    , audio_stream_index_(-1)                  // 新增音频流索引初始化
+    , state_(State::IDLE)
+    , should_stop_(false)
+    , should_pause_(false)
+    , video_packet_callback_(nullptr)
+    , audio_packet_callback_(nullptr) {        // 新增音频回调初始化
+    DEFAULT_LOGD("Demuxer created");
+}
+```
+
+**文件打开逻辑拓展**：
+
+```cpp
+bool Demuxer::openFile(const std::string& file_path) {
+    // ... 现有初始化代码 ...
+    
+    // 查找视频流（非强制）
+    if (!findVideoStream()) {
+        DEFAULT_LOGW("No video stream found in file");
+    }
+    
+    // 查找音频流（非强制）
+    if (!findAudioStream()) {
+        DEFAULT_LOGW("No audio stream found in file");
+    }
+    
+    // 至少需要一个有效流
+    if (video_stream_index_ == -1 && audio_stream_index_ == -1) {
+        DEFAULT_LOGE("No valid video or audio stream found in file");
+        setState(State::ERROR);
+        cleanup();
+        return false;
+    }
+    
+    return true;
+}
+```
+
+**音频流查找实现**：
+```cpp
+bool Demuxer::findAudioStream() {
+    audio_stream_index_ = -1;
+    
+    // 遍历所有流，找到音频流
+    for (unsigned int i = 0; i < format_context_->nb_streams; i++) {
+        if (format_context_->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            audio_stream_index_ = i;
+            break;
+        }
+    }
+    
+    if (audio_stream_index_ == -1) {
+        DEFAULT_LOGW("No audio stream found in file");
+        return false;
+    }
+    
+    // 输出音频流信息
+    AVStream* audio_stream = format_context_->streams[audio_stream_index_];
+    DEFAULT_LOGI("Found audio stream at index %d", audio_stream_index_);
+    DEFAULT_LOGI("Audio codec: %s", avcodec_get_name(audio_stream->codecpar->codec_id));
+    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
+    DEFAULT_LOGI("Audio sample rate: %d", audio_stream->codecpar->sample_rate);
+    
+    return true;
+}
+```
+
+**解复用线程拓展**：
+
+```cpp
+void Demuxer::demuxerThreadFunc() {
+    // ... 现有线程逻辑 ...
+    
+    // 处理视频包和音频包
+    if (packet->stream_index == video_stream_index_) {
+        // 处理视频包
+        if (video_packet_callback_) {
+            video_packet_callback_(packet);
+        }
+        DEFAULT_LOGD("Read video packet: pts=%lld, dts=%lld, size=%d",
+             packet->pts, packet->dts, packet->size);
+             
+    } else if (packet->stream_index == audio_stream_index_) {
+        // 处理音频包
+        if (audio_packet_callback_) {
+            audio_packet_callback_(packet);
+        }
+        DEFAULT_LOGD("Read audio packet: pts=%lld, dts=%lld, size=%d",
+             packet->pts, packet->dts, packet->size);
+    }
+    
+    // ... 其余处理逻辑 ...
+}
+```
+
+**对称的使用模式**
+
+```cpp
+// 设置回调函数
+demuxer->setVideoPacketCallback([this](AVPacket* packet) {
+    videoQueue->enqueue(packet);  // 视频包进入视频队列
+});
+
+demuxer->setAudioPacketCallback([this](AVPacket* packet) {
+    audioQueue->enqueue(packet);  // 音频包进入音频队列
+});
+```
+
+##### 使用示例
+
+```cpp
+// 创建解复用器
+auto demuxer = std::make_unique<Demuxer>();
+
+// 打开包含音频和视频的媒体文件
+if (!demuxer->openFile("/sdcard/movie.mp4")) {
+    LOGE("Failed to open media file");
+    return;
+}
+
+// 设置双路回调
+demuxer->setVideoPacketCallback([&](AVPacket* packet) {
+    LOGD("Received video packet, size: %d", packet->size);
+    // 处理视频包...
+});
+
+demuxer->setAudioPacketCallback([&](AVPacket* packet) {
+    LOGD("Received audio packet, size: %d", packet->size);
+    // 处理音频包...
+});
+
+// 启动解复用
+demuxer->start();
+
+// 输出流信息
+LOGI("Video stream: %s", demuxer->hasVideoStream() ? "Yes" : "No");
+LOGI("Audio stream: %s", demuxer->hasAudioStream() ? "Yes" : "No");
+LOGI("Duration: %lld ms", demuxer->getDurationMs());
+```
+
 
 
 ### day1

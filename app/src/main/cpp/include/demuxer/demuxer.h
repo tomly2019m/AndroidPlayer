@@ -20,8 +20,8 @@ extern "C" {
 }
 
 /**
- * 解复用器类 - 负责从媒体文件中解复用视频包
- * 运行在独立线程中，持续读取视频包并放入队列缓冲器
+ * 解复用器类 - 负责从媒体文件中解复用视频和音频包
+ * 运行在独立线程中，持续读取视频和音频包并通过回调函数分发
  */
 class Demuxer {
 public:
@@ -37,6 +37,9 @@ public:
 
     // 视频包回调函数类型（暂时预留，后续连接队列缓冲器）
     using VideoPacketCallback = std::function<void(AVPacket*)>;
+    
+    // 音频包回调函数类型（暂时预留，后续连接队列缓冲器）
+    using AudioPacketCallback = std::function<void(AVPacket*)>;
 
 public:
     Demuxer();
@@ -98,10 +101,22 @@ public:
     void setVideoPacketCallback(VideoPacketCallback callback);
 
     /**
+     * 设置音频包回调函数（预留接口）
+     * @param callback 回调函数
+     */
+    void setAudioPacketCallback(AudioPacketCallback callback);
+
+    /**
      * 获取视频流信息
      * @return 视频流索引，-1表示没有视频流
      */
     int getVideoStreamIndex() const;
+
+    /**
+     * 获取音频流信息
+     * @return 音频流索引，-1表示没有音频流
+     */
+    int getAudioStreamIndex() const;
 
     /**
      * 获取视频编解码器参数
@@ -110,10 +125,28 @@ public:
     AVCodecParameters* getVideoCodecParameters() const;
 
     /**
+     * 获取音频编解码器参数
+     * @return 编解码器参数，nullptr表示无效
+     */
+    AVCodecParameters* getAudioCodecParameters() const;
+
+    /**
      * 获取文件总时长（毫秒）
      * @return 时长，-1表示未知
      */
     int64_t getDurationMs() const;
+
+    /**
+     * 是否包含视频流
+     * @return 是否有视频流
+     */
+    bool hasVideoStream() const;
+
+    /**
+     * 是否包含音频流
+     * @return 是否有音频流
+     */
+    bool hasAudioStream() const;
 
 private:
     /**
@@ -134,6 +167,12 @@ private:
     bool findVideoStream();
 
     /**
+     * 查找音频流
+     * @return 是否找到音频流
+     */
+    bool findAudioStream();
+
+    /**
      * 清理资源
      */
     void cleanup();
@@ -148,6 +187,7 @@ private:
     // FFmpeg相关
     AVFormatContext* format_context_;           // 格式上下文
     int video_stream_index_;                    // 视频流索引
+    int audio_stream_index_;                    // 音频流索引
     std::string file_path_;                     // 文件路径
 
     // 线程控制
@@ -158,6 +198,7 @@ private:
 
     // 回调函数（预留接口）
     VideoPacketCallback video_packet_callback_;
+    AudioPacketCallback audio_packet_callback_;
 
     // 线程同步
     mutable std::mutex state_mutex_;

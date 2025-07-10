@@ -1,7 +1,7 @@
 //
 // Created by 唐良平 on 7/10/2025.
-// 解复用器类 - 负责从媒体文件中解复用视频包
-// 运行在独立线程中，持续读取视频包并放入队列缓冲器
+// 解复用器类 - 负责从媒体文件中解复用视频和音频包
+// 运行在独立线程中，持续读取视频和音频包并通过回调函数分发
 //
 
 #include "demuxer/demuxer.h"
@@ -19,10 +19,12 @@ static const char* get_error_string(int errnum) {
 Demuxer::Demuxer()
     : format_context_(nullptr)
     , video_stream_index_(-1)
+    , audio_stream_index_(-1)
     , state_(State::IDLE)
     , should_stop_(false)
     , should_pause_(false)
-    , video_packet_callback_(nullptr) {
+    , video_packet_callback_(nullptr)
+    , audio_packet_callback_(nullptr) {
     DEFAULT_LOGD("Demuxer created");
 }
 
@@ -51,6 +53,17 @@ bool Demuxer::openFile(const std::string& file_path) {
     
     // 查找视频流
     if (!findVideoStream()) {
+        DEFAULT_LOGW("No video stream found in file");
+    }
+    
+    // 查找音频流
+    if (!findAudioStream()) {
+        DEFAULT_LOGW("No audio stream found in file");
+    }
+    
+    // 检查是否至少有一个流（视频或音频）
+    if (video_stream_index_ == -1 && audio_stream_index_ == -1) {
+        DEFAULT_LOGE("No valid video or audio stream found in file");
         setState(State::ERROR);
         cleanup();
         return false;
@@ -69,6 +82,7 @@ void Demuxer::closeFile() {
     cleanup();
     file_path_.clear();
     video_stream_index_ = -1;
+    audio_stream_index_ = -1;
     setState(State::IDLE);
     DEFAULT_LOGI("File closed");
 }
@@ -77,8 +91,8 @@ void Demuxer::closeFile() {
 bool Demuxer::start() {
 
     // 状态检查
-    if (format_context_ == nullptr || video_stream_index_ == -1) {
-        DEFAULT_LOGE("Cannot start demuxer: no file opened or no video stream found");
+    if (format_context_ == nullptr || (video_stream_index_ == -1 && audio_stream_index_ == -1)) {
+        DEFAULT_LOGE("Cannot start demuxer: no file opened or no valid streams found");
         return false;
     }
     
@@ -167,9 +181,21 @@ void Demuxer::setVideoPacketCallback(VideoPacketCallback callback) {
     DEFAULT_LOGD("Video packet callback set");
 }
 
+// 设置音频包回调函数
+void Demuxer::setAudioPacketCallback(AudioPacketCallback callback) {
+    // 使用移动语义 避免拷贝
+    audio_packet_callback_ = std::move(callback);
+    DEFAULT_LOGD("Audio packet callback set");
+}
+
 // 获取视频流索引
 int Demuxer::getVideoStreamIndex() const {
     return video_stream_index_;
+}
+
+// 获取音频流索引
+int Demuxer::getAudioStreamIndex() const {
+    return audio_stream_index_;
 }
 
 // 获取视频流编码参数
@@ -180,6 +206,14 @@ AVCodecParameters* Demuxer::getVideoCodecParameters() const {
     return format_context_->streams[video_stream_index_]->codecpar;
 }
 
+// 获取音频流编码参数
+AVCodecParameters* Demuxer::getAudioCodecParameters() const {
+    if (format_context_ == nullptr || audio_stream_index_ == -1) {
+        return nullptr;
+    }
+    return format_context_->streams[audio_stream_index_]->codecpar;
+}
+
 // 获取媒体文件时长
 int64_t Demuxer::getDurationMs() const {
     if (format_context_ == nullptr || format_context_->duration == AV_NOPTS_VALUE) {
@@ -188,7 +222,17 @@ int64_t Demuxer::getDurationMs() const {
     return format_context_->duration / 1000; // 转换为毫秒
 }
 
-// 解复用器线程函数 持续读取视频包并放入队列缓冲器
+// 是否包含视频流
+bool Demuxer::hasVideoStream() const {
+    return video_stream_index_ != -1;
+}
+
+// 是否包含音频流
+bool Demuxer::hasAudioStream() const {
+    return audio_stream_index_ != -1;
+}
+
+// 解复用器线程函数 持续读取视频和音频包并通过回调函数分发
 void Demuxer::demuxerThreadFunc() {
     DEFAULT_LOGI("Demuxer thread started");
     
@@ -228,7 +272,7 @@ void Demuxer::demuxerThreadFunc() {
             break;
         }
         
-        // 目前只处理视频包 之后可以添加音频包
+        // 处理视频包和音频包
         if (packet->stream_index == video_stream_index_) {
             // 如果设置了回调函数，调用回调函数
             if (video_packet_callback_) {
@@ -237,7 +281,17 @@ void Demuxer::demuxerThreadFunc() {
             }
             
             // 打印日志
-            DEFAULT_LOGI("Read video packet: pts=%lld, dts=%lld, size=%d",
+            DEFAULT_LOGD("Read video packet: pts=%lld, dts=%lld, size=%d",
+                 packet->pts, packet->dts, packet->size);
+        } else if (packet->stream_index == audio_stream_index_) {
+            // 处理音频包
+            if (audio_packet_callback_) {
+                // 对于player来说 回调函数就是把解复用的包放入线程安全队列中
+                audio_packet_callback_(packet);
+            }
+            
+            // 打印日志
+            DEFAULT_LOGD("Read audio packet: pts=%lld, dts=%lld, size=%d",
                  packet->pts, packet->dts, packet->size);
         }
         
@@ -296,7 +350,7 @@ bool Demuxer::findVideoStream() {
     }
     
     if (video_stream_index_ == -1) {
-        DEFAULT_LOGE("No video stream found in file");
+        DEFAULT_LOGW("No video stream found in file");
         return false;
     }
     
@@ -304,6 +358,31 @@ bool Demuxer::findVideoStream() {
     DEFAULT_LOGI("Found video stream at index %d", video_stream_index_);
     DEFAULT_LOGI("Video codec: %s", avcodec_get_name(video_stream->codecpar->codec_id));
     DEFAULT_LOGI("Video resolution: %dx%d", video_stream->codecpar->width, video_stream->codecpar->height);
+    
+    return true;
+}
+
+bool Demuxer::findAudioStream() {
+    audio_stream_index_ = -1;
+    
+    // 遍历所有流 找到音频流
+    for (unsigned int i = 0; i < format_context_->nb_streams; i++) {
+        if (format_context_->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            audio_stream_index_ = i;
+            break;
+        }
+    }
+    
+    if (audio_stream_index_ == -1) {
+        DEFAULT_LOGW("No audio stream found in file");
+        return false;
+    }
+    
+    AVStream* audio_stream = format_context_->streams[audio_stream_index_];
+    DEFAULT_LOGI("Found audio stream at index %d", audio_stream_index_);
+    DEFAULT_LOGI("Audio codec: %s", avcodec_get_name(audio_stream->codecpar->codec_id));
+    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
+    DEFAULT_LOGI("Audio sample rate: %d", audio_stream->codecpar->sample_rate);
     
     return true;
 }
