@@ -4,9 +4,16 @@
 
 #### 解复用器音频扩展设计与实现
 
+##### 核心架构和流程
+
+```
+MediaFile → Demuxer Thread → Audio Packets → Queue Buffer → Decoder
+           (Producer)                        (Consumer)
+```
+
 ##### 扩展背景
 
-在Day1中，我们实现了基础的解复用器(`Demuxer`)，但该版本只支持视频流的解复用处理。实际的媒体文件通常包含视频流和音频流，为了构建完整的媒体播放器，需要扩展解复用器以同时支持音频和视频流的处理。
+在Day1中，基于实现的基础的解复用器(`Demuxer`)，但该版本只支持视频流的解复用处理。实际的媒体文件通常包含视频流和音频流，为了构建完整的媒体播放器，需要扩展解复用器以同时支持音频和视频流的处理。
 
 ##### 设计目标
 
@@ -190,7 +197,141 @@ LOGI("Audio stream: %s", demuxer->hasAudioStream() ? "Yes" : "No");
 LOGI("Duration: %lld ms", demuxer->getDurationMs());
 ```
 
+#### 音频解码器的设计和实现
 
+##### 设计概述
+
+基于视频解码器(`VideoDecoder`)的经验，设计并实现了对称的音频解码器(`AudioDecoder`)。音频解码器采用**独立线程+消费者模式+PCM输出**的设计，负责将音频数据包解码为标准PCM格式。
+
+##### 核心架构
+
+```
+外部AudioPacketQueue → AudioDecoder Thread → PCM Frames → 音频渲染器
+                    (消费者)             (生产者)
+```
+
+##### 关键设计特性
+
+**1. PCM帧数据结构**
+```cpp
+struct PCMFrame {
+    uint8_t* data;              // PCM数据缓冲区
+    int data_size;              // 数据大小（字节）
+    int sample_rate;            // 采样率
+    int channels;               // 声道数
+    int samples_per_channel;    // 每声道采样数
+    AVSampleFormat sample_format; // 采样格式
+    int64_t pts;                // 时间戳
+};
+```
+
+**2. 回调函数设计**
+```cpp
+// PCM帧输出回调（输出给音频渲染器）
+using PCMFrameCallback = std::function<void(const PCMFrame&)>;
+
+// 数据包获取回调（从外部队列获取packet）
+using PacketGetCallback = std::function<bool(AVPacket**)>;
+```
+
+**3. 初始化接口**
+```cpp
+bool init(AVCodecParameters* codecpar, 
+          int target_sample_rate = 0,      // 目标采样率
+          int target_channels = 0,         // 目标声道数  
+          AVSampleFormat target_sample_format = AV_SAMPLE_FMT_S16);
+```
+
+##### 核心实现要点
+
+**1. 音频重采样处理**
+- 使用`libswresample`进行格式转换和重采样
+- 支持任意输入格式转换为目标PCM格式
+- 自动处理采样率、声道数、采样格式的转换
+
+**2. 线程安全设计**
+```cpp
+void decoderThreadFunc() {
+    while (!should_stop_) {
+        // 处理暂停状态
+        if (should_pause_) {
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
+        }
+        
+        // 从队列获取音频包
+        if (getPacketFromQueue(&packet)) {
+            decodePacket(packet);  // 解码并输出PCM
+        }
+    }
+}
+```
+
+**3. PCM格式转换流程**
+```cpp
+bool convertToPCM(AVFrame* src_frame) {
+    // 计算输出采样数
+    int out_samples = av_rescale_rnd(
+        swr_get_delay(swr_context_, src_frame->sample_rate) + src_frame->nb_samples,
+        target_sample_rate_, src_frame->sample_rate, AV_ROUND_UP);
+    
+    // 执行重采样
+    int converted_samples = swr_convert(swr_context_, &pcm_buffer_, out_samples,
+                                       (const uint8_t**)src_frame->data, src_frame->nb_samples);
+    
+    // 输出PCM帧
+    if (converted_samples > 0 && pcm_frame_callback_) {
+        PCMFrame pcm_frame;
+        pcm_frame.data = pcm_buffer_;
+        pcm_frame.data_size = /* 计算数据大小 */;
+        pcm_frame.sample_rate = target_sample_rate_;
+        pcm_frame.channels = target_channels_;
+        pcm_frame.samples_per_channel = converted_samples;
+        pcm_frame.pts = src_frame->pts;
+        
+        pcm_frame_callback_(pcm_frame);
+    }
+}
+```
+
+##### 使用示例
+
+```cpp
+// 创建音频解码器
+auto audioDecoder = std::make_unique<AudioDecoder>();
+
+// 初始化解码器（输出44.1kHz立体声16bit PCM）
+if (!audioDecoder->init(audio_codecpar, 44100, 2, AV_SAMPLE_FMT_S16)) {
+    LOGE("Failed to initialize audio decoder");
+    return;
+}
+
+// 设置音频包获取回调
+audioDecoder->setPacketGetCallback([&](AVPacket** packet) -> bool {
+    return audioPacketQueue->tryDequeue(*packet);
+});
+
+// 设置PCM帧输出回调
+audioDecoder->setPCMFrameCallback([&](const PCMFrame& frame) {
+    // 将PCM数据发送给音频渲染器
+    audioRenderer->render(frame.data, frame.data_size);
+});
+
+// 启动解码线程
+audioDecoder->start();
+```
+
+##### 与视频解码器的对比
+
+| 特性 | VideoDecoder | AudioDecoder |
+|------|--------------|--------------|
+| 输出格式 | YUV420P帧 | PCM音频帧 |
+| 转换库 | libswscale | libswresample |
+| 关键参数 | 宽度/高度 | 采样率/声道数 |
+| 数据结构 | YUVFrame | PCMFrame |
+| 转换目标 | 统一视频格式 | 统一音频格式 |
+
+通过对称的设计，音频解码器与视频解码器具有一致的接口和生命周期管理，方便管理和调用。
 
 ### day1
 
