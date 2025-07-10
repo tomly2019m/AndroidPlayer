@@ -11,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.provider.Settings;
+import android.util.Log;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.Button;
@@ -18,7 +19,11 @@ import android.widget.SeekBar;
 
 import com.example.androidplayer.databinding.ActivityMainBinding;
 
+import java.io.File;
+
 public class MainActivity extends AppCompatActivity {
+    private static final String TAG = "AndroidPlayer";
+    
     // Used to load the 'androidplayer' library on application startup.
     static {
         System.loadLibrary("androidplayer");
@@ -53,7 +58,11 @@ public class MainActivity extends AppCompatActivity {
         };
 
         player = new Player();
-        player.setDataSource("file:/sdcard/test12.mp4");
+
+        // 校验文件 是否可用
+        //validFileExist("/sdcard/test-tlp.mp4");
+
+        player.setDataSource("file:/sdcard/test-tlp.mp4");
 
         ((SurfaceView) findViewById(R.id.surfaceView)).getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -164,5 +173,51 @@ public class MainActivity extends AppCompatActivity {
         msg.setData(bundle);
         msg.what = 1;
         mHandler.sendMessage(msg);
+    }
+
+
+    // 验证一下目标路径是否可读
+    private static void validFileExist(String filePath) {
+
+        Log.d(TAG, "开始检查视频文件...");
+        Log.d(TAG, "文件路径: " + filePath);
+
+        // 检查文件是否存在
+        File videoFile = new File(filePath);
+        if (videoFile.exists()) {
+            Log.d(TAG, "✓ 文件存在");
+            Log.d(TAG, "文件大小: " + videoFile.length() + " bytes (" + (videoFile.length() / 1024.0 / 1024.0) + " MB)");
+            Log.d(TAG, "文件可读: " + videoFile.canRead());
+            Log.d(TAG, "文件最后修改时间: " + new java.util.Date(videoFile.lastModified()));
+
+            // 检查外部存储状态
+            String externalStorageState = Environment.getExternalStorageState();
+            Log.d(TAG, "外部存储状态: " + externalStorageState);
+
+            if (Environment.MEDIA_MOUNTED.equals(externalStorageState)) {
+                Log.d(TAG, "✓ 外部存储已挂载");
+            } else {
+                Log.e(TAG, "✗ 外部存储未正确挂载");
+            }
+
+        } else {
+            Log.e(TAG, "✗ 文件不存在: " + filePath);
+
+            // 尝试列出/sdcard/目录下的所有文件
+            File sdcardDir = new File("/sdcard/");
+            if (sdcardDir.exists() && sdcardDir.isDirectory()) {
+                Log.d(TAG, "/sdcard/ 目录内容:");
+                File[] files = sdcardDir.listFiles();
+                if (files != null) {
+                    for (File file : files) {
+                        if (file.getName().contains("test") || file.getName().contains("mp4")) {
+                            Log.d(TAG, "- " + file.getName() + " (大小: " + file.length() + " bytes)");
+                        }
+                    }
+                } else {
+                    Log.e(TAG, "无法读取/sdcard/目录内容");
+                }
+            }
+        }
     }
 }

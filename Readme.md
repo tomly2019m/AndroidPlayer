@@ -79,4 +79,61 @@ INSTALL libavutil/libavutil.pc
 
 ![image-20250710101624965](Readme.assets/image-20250710101624965.png)
 
-#### 
+#### 设计项目结构
+
+本项目是一个基于FFmpeg的Android视频播放器，采用分层架构设计，主要包含以下几个核心部分：
+
+##### 项目总体架构
+
+```
+AndroidPlayer (Android App)
+    ├── Java层 (应用逻辑层)
+    │   ├── MainActivity.java    # 主界面活动，负责UI交互
+    │   └── Player.java         # 播放器封装类，提供播放控制接口
+    │
+    ├── JNI层 (桥接层)
+    │   ├── native_lib.cpp      # JNI方法实现入口
+    │   ├── AAudioRender.cpp/h  # 音频渲染模块
+    │   └── ANWRender.cpp/h     # 视频渲染模块 (Android Native Window)
+    │
+    ├── Native层 (核心处理层)
+    │   ├── audio/              # 音频处理模块
+    │   ├── video/              # 视频处理模块  
+    │   ├── demuxer/            # 解封装模块
+    │   └── util/               # 工具类模块
+    │
+    └── FFmpeg库
+        └── libffmpeg-tlp.so    # 编译后的FFmpeg动态库
+```
+
+##### JNI层详细目录结构
+
+```
+app/src/main/cpp/
+├── CMakeLists.txt              # CMake构建配置文件
+├── native_lib.cpp              # JNI方法入口文件
+├── AAudioRender.cpp            # 音频渲染实现
+├── ANWRender.cpp               # 视频渲染实现
+├── include/                    # 头文件目录
+│   ├── AAudioRender.h          # 音频渲染类头文件
+│   ├── ANWRender.h             # 视频渲染类头文件
+│   ├── log.h                   # Android日志宏定义
+│   └── libavcodec/             # FFmpeg libavcodec 头文件
+│   └── libavdevice/            # FFmpeg libavdevice 头文件
+│   └── libavfilter/            # FFmpeg libavfilter 头文件
+│   └── libavformat/            # FFmpeg libavformat 头文件
+│   └── libavutil/              # FFmpeg libavutil 头文件
+│   └── libswresample/          # FFmpeg libswresample 头文件
+│   └── libswscale/             # FFmpeg libswscale 头文件
+└── src/                        # 预留的功能模块目录（当前为空）
+    ├── audio/                  # 音频处理模块（预留）
+    ├── video/                  # 视频处理模块（预留）
+    ├── demuxer/                # 解封装模块（预留）
+    └── util/                   # 工具模块（预留）
+```
+
+#### 上传视频文件到虚拟安卓机 并检查文件是否可用
+
+![image-20250710104731372](Readme.assets/image-20250710104731372.png)
+
+运行结果显示 文件可用 因此在文件读取时 不会有问题
