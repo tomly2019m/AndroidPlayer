@@ -76,6 +76,7 @@ function build_android {
     --extra-cflags="-fPIC -O3 -DANDROID -D__ANDROID_API__=$API" \
     --extra-ldflags="-fPIC" \
     --enable-pic \
+    ## 因为不知名原因 启用这些优化会编译不了 因此禁用（应该跟虚拟机的CPU模拟有关系）
     --disable-asm \
     --disable-mmx \
     --disable-mmxext \

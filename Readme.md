@@ -8,6 +8,38 @@
 
 思路是先将所有的库编译成.a静态库 然后链接成so动态库  编译脚本在根目录下的`script`中，名字为`buildx86_64.sh`。
 
+#### 编译报错
+
+```sh
+with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: error: ../ffmpeg-android/x86_64/lib/libavcodec.a(vp9lpf_16bpp.o): requires dynamic R_X86_64_PC32 reloc against 'ff_pw_m1' which may overflow at runtime; recompile with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: error: ../ffmpeg-android/x86_64/lib/libavcodec.a(vp9mc.o): requires dynamic R_X86_64_PC32 reloc against 'ff_pw_64' which may overflow at runtime; recompile with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: error: ../ffmpeg-android/x86_64/lib/libavcodec.a(vp9mc_16bpp.o): requires dynamic R_X86_64_PC32 reloc against 'ff_pw_1023' which may overflow at runtime; recompile with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: error: ../ffmpeg-android/x86_64/lib/libswscale.a(rgb2rgb.o): requires dynamic R_X86_64_PC32 reloc against 'ff_w1111' which may overflow at runtime; recompile with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: error: ../ffmpeg-android/x86_64/lib/libswscale.a(swscale.o): requires dynamic R_X86_64_PC32 reloc against 'ff_M24A' which may overflow at runtime; recompile with -fPIC
+/home/ubuntu2204/Android/Sdk/ndk/21.3.6528147/toolchains/llvm/prebuilt/linux-x86_64/bin/../lib/gcc/x86_64-linux-android/4.9.x/../../../../x86_64-linux-android/bin/ld: warning: shared library text segment is not shareable
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+```
+
+查找到的原因：不明，猜测和虚拟机的CPU模拟的指令集有关系 
+
+**解决方案：**禁用相关的指令集优化 在config中添加配置
+
+```sh
+--disable-asm \
+--disable-mmx \
+--disable-mmxext \
+--disable-sse \
+--disable-sse2 \
+--disable-sse3 \
+--disable-ssse3 \
+--disable-sse4 \
+--disable-sse42 \
+--disable-avx \
+--disable-avx2 \
+--disable-inline-asm
+```
+
 #### 编译结果
 
 ```sh
@@ -28,11 +60,9 @@ INSTALL libavutil/lzo.h
 INSTALL libavutil/avconfig.h
 INSTALL libavutil/ffversion.h
 INSTALL libavutil/libavutil.pc
-开始合并所有so文件为libffmpeg-tlp.so...
-正在合并所有so文件...
 ```
 
-#### 直接运行发现报错，没有log.h文件
+#### 直接Android 项目运行发现报错，没有log.h文件
 
 ![image-20250710093514048](Readme.assets/image-20250710093514048.png)
 
@@ -47,3 +77,6 @@ INSTALL libavutil/libavutil.pc
 
 再次编译执行，已经正常，无报错
 
+![image-20250710101624965](Readme.assets/image-20250710101624965.png)
+
+#### 
