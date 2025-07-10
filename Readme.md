@@ -235,6 +235,91 @@ public:
    - 在TODO注释处预留队列缓冲器连接点
    - 支持后续添加音频流处理
 
+#### 解复用器的使用方法
+
+解复用器采用**独立线程+回调**的设计模式，使用流程包含初始化、启动、控制和清理四个阶段：
+
+##### 基本使用流程
+
+**1. 创建和初始化**
+
+```cpp
+// 创建解复用器对象
+std::unique_ptr<Demuxer> demuxer = std::make_unique<Demuxer>();
+
+// 打开媒体文件
+std::string filePath = "/sdcard/test_video.mp4";
+if (!demuxer->openFile(filePath)) {
+    LOGE("Failed to open file: %s", filePath.c_str());
+    return false;
+}
+
+// 获取视频流信息
+int videoStreamIndex = demuxer->getVideoStreamIndex();
+AVCodecParameters* codecpar = demuxer->getVideoCodecParameters();
+int64_t duration = demuxer->getDurationMs();
+LOGI("Video stream: %d, Duration: %lld ms", videoStreamIndex, duration);
+```
+
+**2. 设置数据包回调**
+```cpp
+// 设置视频包处理回调（连接到队列缓冲器）
+demuxer->setVideoPacketCallback([this](AVPacket* packet) {
+    // 复制数据包并放入线程安全队列
+    AVPacket* packet_copy = av_packet_alloc();
+    if (av_packet_ref(packet_copy, packet) == 0) {
+        if (!packetQueue->enqueue(packet_copy)) {
+            // 队列满了，丢弃数据包
+            av_packet_free(&packet_copy);
+            LOGW("Packet queue full, dropping packet");
+        }
+    }
+});
+```
+
+**3. 启动解复用线程**
+
+```cpp
+// 启动解复用器
+if (!demuxer->start()) {
+    LOGE("Failed to start demuxer");
+    return false;
+}
+
+LOGI("Demuxer started, state: %d", static_cast<int>(demuxer->getState()));
+// 此时解复用器开始在后台线程中持续读取视频包
+```
+
+**4. 运行时控制**
+```cpp
+// 暂停解复用（线程仍运行，但停止读取数据包）
+demuxer->pause();
+
+// 恢复解复用
+demuxer->resume();
+
+// 检查运行状态
+if (demuxer->isRunning()) {
+    LOGI("Demuxer is running");
+}
+
+// 获取当前状态
+Demuxer::State state = demuxer->getState();
+```
+
+**5. 停止和清理**
+```cpp
+// 停止解复用器（停止线程并等待完成）
+demuxer->stop();
+
+// 关闭文件（自动清理FFmpeg资源）
+demuxer->closeFile();
+
+// 解复用器对象析构时会自动调用stop()和closeFile()
+```
+
+
+
 #### player的设计
 
 Player类采用**状态机+组件化**设计，作为播放器的核心控制器：
@@ -403,16 +488,16 @@ void writeYUVFrame(const YUVFrame& frame) {
 - **线程安全队列**：使用`tryDequeue()`非阻塞方式避免死锁
 - **内存管理**：`av_packet_ref()`复制数据包，`av_packet_free()`自动释放
 - **格式转换**：任意输入格式 → YUV420P标准输出
-- **文件自动保存**：解码后的YUV数据直接写入SD卡
-- **状态同步**：支持play/pause/stop完整生命周期控制
 
 ##### 使用效果
 
-运行后会在`/sdcard/test-tlp.yuv`生成标准YUV420P文件，将生成的YUV文件上传到虚拟机内，使用工具播放验证：
+运行后会在`/sdcard/test-tlp.yuv`生成标准YUV420P文件，将生成的YUV文件上传到虚拟机内，使用工具播放验证，这里需要注意的一点是分辨率要和原视频分辨率一致 否则播放会花屏：
 ```bash
 # 使用ffplay播放YUV文件
 ffplay -f rawvideo -pixel_format yuv420p -video_size 1024x436 test-tlp.yuv
 ```
 
 <video src="Readme.assets/QQ2025710-153958-HD.mp4"></video>
+
+## **<font color='red'>如果视频播放不了，视频文件在`Readme.assets`文件夹中。</font>**
 

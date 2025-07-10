@@ -1,5 +1,7 @@
 //
 // Created by 唐良平 on 7/10/2025.
+// 解复用器类 - 负责从媒体文件中解复用视频包
+// 运行在独立线程中，持续读取视频包并放入队列缓冲器
 //
 
 #include "demuxer/demuxer.h"
@@ -13,6 +15,7 @@ static const char* get_error_string(int errnum) {
     return error_buffer;
 }
 
+// 初始化Demuxer
 Demuxer::Demuxer()
     : format_context_(nullptr)
     , video_stream_index_(-1)
@@ -35,28 +38,34 @@ bool Demuxer::openFile(const std::string& file_path) {
         return false;
     }
 
+    // 打开文件 设置状态为准备中
     setState(State::PREPARING);
     
     file_path_ = file_path;
     
+    // 初始化格式上下文
     if (!initFormatContext()) {
         setState(State::ERROR);
         return false;
     }
     
+    // 查找视频流
     if (!findVideoStream()) {
         setState(State::ERROR);
         cleanup();
         return false;
     }
     
+    // 设置状态为空闲
     setState(State::IDLE);
     DEFAULT_LOGI("Successfully opened file: %s", file_path.c_str());
     return true;
 }
 
 void Demuxer::closeFile() {
+    // 停止解复用器
     stop();
+    // 清理资源
     cleanup();
     file_path_.clear();
     video_stream_index_ = -1;
@@ -64,7 +73,10 @@ void Demuxer::closeFile() {
     DEFAULT_LOGI("File closed");
 }
 
+// 启动解复用器 启动一个独立的线程 持续读取视频包并放入队列缓冲器
 bool Demuxer::start() {
+
+    // 状态检查
     if (format_context_ == nullptr || video_stream_index_ == -1) {
         DEFAULT_LOGE("Cannot start demuxer: no file opened or no video stream found");
         return false;
@@ -75,10 +87,12 @@ bool Demuxer::start() {
         return false;
     }
     
+    // 初始化停止和暂停标志
     should_stop_ = false;
     should_pause_ = false;
     
     try {
+        // 创建解复用线程 并设置状态为运行中
         demuxer_thread_ = std::make_unique<std::thread>(&Demuxer::demuxerThreadFunc, this);
         setState(State::RUNNING);
         DEFAULT_LOGI("Demuxer thread started");
@@ -90,11 +104,14 @@ bool Demuxer::start() {
     }
 }
 
+
+// 停止解复用器 停止线程 并设置状态为已停止
 void Demuxer::stop() {
     if (getState() == State::IDLE || getState() == State::STOPPED) {
         return;
     }
     
+    // 通知线程停止
     should_stop_ = true;
     
     // 唤醒可能正在等待的暂停状态
@@ -103,6 +120,7 @@ void Demuxer::stop() {
         pause_cv_.notify_all();
     }
     
+    // 等待线程结束
     if (demuxer_thread_ && demuxer_thread_->joinable()) {
         demuxer_thread_->join();
         demuxer_thread_.reset();
@@ -112,6 +130,7 @@ void Demuxer::stop() {
     DEFAULT_LOGI("Demuxer stopped");
 }
 
+// 暂停解复用器 设置暂停标志 并设置状态为暂停
 void Demuxer::pause() {
     if (getState() == State::RUNNING) {
         should_pause_ = true;
@@ -120,6 +139,7 @@ void Demuxer::pause() {
     }
 }
 
+// 恢复解复用器 设置暂停标志为false 并设置状态为运行中
 void Demuxer::resume() {
     if (getState() == State::PAUSED) {
         should_pause_ = false;
@@ -129,24 +149,30 @@ void Demuxer::resume() {
     }
 }
 
+// 获取解复用器状态
 Demuxer::State Demuxer::getState() const {
     return state_.load();
 }
 
+// 检查解复用器是否正在运行
 bool Demuxer::isRunning() const {
     State current_state = getState();
     return current_state == State::RUNNING || current_state == State::PAUSED;
 }
 
+// 设置视频包回调函数
 void Demuxer::setVideoPacketCallback(VideoPacketCallback callback) {
+    // 使用移动语义 避免拷贝
     video_packet_callback_ = std::move(callback);
     DEFAULT_LOGD("Video packet callback set");
 }
 
+// 获取视频流索引
 int Demuxer::getVideoStreamIndex() const {
     return video_stream_index_;
 }
 
+// 获取视频流编码参数
 AVCodecParameters* Demuxer::getVideoCodecParameters() const {
     if (format_context_ == nullptr || video_stream_index_ == -1) {
         return nullptr;
@@ -154,6 +180,7 @@ AVCodecParameters* Demuxer::getVideoCodecParameters() const {
     return format_context_->streams[video_stream_index_]->codecpar;
 }
 
+// 获取媒体文件时长
 int64_t Demuxer::getDurationMs() const {
     if (format_context_ == nullptr || format_context_->duration == AV_NOPTS_VALUE) {
         return -1;
@@ -161,9 +188,11 @@ int64_t Demuxer::getDurationMs() const {
     return format_context_->duration / 1000; // 转换为毫秒
 }
 
+// 解复用器线程函数 持续读取视频包并放入队列缓冲器
 void Demuxer::demuxerThreadFunc() {
     DEFAULT_LOGI("Demuxer thread started");
     
+    // 分配数据包
     AVPacket* packet = av_packet_alloc();
     if (!packet) {
         DEFAULT_LOGE("Failed to allocate packet");
@@ -171,12 +200,16 @@ void Demuxer::demuxerThreadFunc() {
         return;
     }
 
+
+    // 不断的读取数据包 直到停止
     while (!should_stop_) {
         // 处理暂停状态
         if (should_pause_) {
             std::unique_lock<std::mutex> lock(state_mutex_);
+            // 如果暂停了 则等待 直到恢复或停止
             pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
             if (should_stop_) {
+                // 如果停止了 则退出循环
                 break;
             }
         }
@@ -184,25 +217,26 @@ void Demuxer::demuxerThreadFunc() {
         // 读取数据包
         int ret = av_read_frame(format_context_, packet);
         if (ret < 0) {
+            // 如果读取到文件末尾 则退出循环
             if (ret == AVERROR_EOF) {
                 DEFAULT_LOGI("Reached end of file");
             } else {
+                // 如果读取到错误 则设置状态为错误
                 DEFAULT_LOGE("Error reading frame: %s", get_error_string(ret));
                 setState(State::ERROR);
             }
             break;
         }
         
-        // 只处理视频包
+        // 目前只处理视频包 之后可以添加音频包
         if (packet->stream_index == video_stream_index_) {
             // 如果设置了回调函数，调用回调函数
             if (video_packet_callback_) {
+                // 对于player来说 回调函数就是把解复用的包放入线程安全队列中
                 video_packet_callback_(packet);
             }
             
-            // TODO: 这里将来会把包放入队列缓冲器
-            // queue_->enqueue(packet);
-            
+            // 打印日志
             DEFAULT_LOGI("Read video packet: pts=%lld, dts=%lld, size=%d",
                  packet->pts, packet->dts, packet->size);
         }
@@ -213,10 +247,12 @@ void Demuxer::demuxerThreadFunc() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     
+    // 释放数据包
     av_packet_free(&packet);
     DEFAULT_LOGI("Demuxer thread finished");
 }
 
+// 初始化格式上下文
 bool Demuxer::initFormatContext() {
     // 分配格式上下文
     format_context_ = avformat_alloc_context();
@@ -225,7 +261,7 @@ bool Demuxer::initFormatContext() {
         return false;
     }
     
-    // 打开输入文件
+    // 打开输入文件 file_path是初始化时传入的文件路径
     int ret = avformat_open_input(&format_context_, file_path_.c_str(), nullptr, nullptr);
     if (ret < 0) {
         DEFAULT_LOGE("Failed to open input file '%s': %s", file_path_.c_str(), get_error_string(ret));
@@ -251,6 +287,7 @@ bool Demuxer::initFormatContext() {
 bool Demuxer::findVideoStream() {
     video_stream_index_ = -1;
     
+    // 遍历所有流 找到视频流
     for (unsigned int i = 0; i < format_context_->nb_streams; i++) {
         if (format_context_->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             video_stream_index_ = i;

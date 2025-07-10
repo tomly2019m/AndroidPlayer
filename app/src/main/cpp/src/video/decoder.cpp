@@ -59,7 +59,8 @@ bool VideoDecoder::init(AVCodecParameters* codecpar, int target_width, int targe
     // 设置目标尺寸
     target_width_ = target_width > 0 ? target_width : codecpar->width;
     target_height_ = target_height > 0 ? target_height : codecpar->height;
-    
+
+    // 初始化解码器上下文
     if (!initCodecContext(codecpar)) {
         LOGE(TAG, "Failed to initialize codec context");
         setState(State::ERROR);
@@ -124,7 +125,9 @@ bool VideoDecoder::start() {
     should_flush_ = false;
     
     try {
+        // 创建解码线程
         decoder_thread_ = std::make_unique<std::thread>(&VideoDecoder::decoderThreadFunc, this);
+        // 设置状态为运行中
         setState(State::RUNNING);
         LOGI(TAG, "VideoDecoder started successfully");
         return true;
@@ -144,9 +147,10 @@ void VideoDecoder::stop() {
         return;
     }
     
+    // 设置停止标志
     should_stop_ = true;
     
-    // 唤醒可能在等待的线程
+    // 唤醒可能在等待的线程 通知线程停止
     pause_cv_.notify_all();
     
     // 等待线程结束
@@ -155,6 +159,7 @@ void VideoDecoder::stop() {
         decoder_thread_.reset();
     }
     
+    // 设置状态为已停止
     setState(State::STOPPED);
     LOGI(TAG, "VideoDecoder stopped");
 }
@@ -197,6 +202,7 @@ void VideoDecoder::flush() {
         return;
     }
     
+    // 设置刷新标志
     should_flush_ = true;
     setState(State::FLUSHING);
     LOGI(TAG, "VideoDecoder flush requested");
@@ -292,6 +298,7 @@ void VideoDecoder::decoderThreadFunc() {
         // 检查刷新状态
         if (should_flush_) {
             LOGI(TAG, "Flushing decoder");
+            // 刷新缓冲区 清空解码器缓冲区
             avcodec_flush_buffers(codec_context_);
             should_flush_ = false;
             setState(State::RUNNING);
@@ -300,6 +307,8 @@ void VideoDecoder::decoderThreadFunc() {
         
         // 从外部队列获取数据包
         AVPacket* packet = nullptr;
+
+        // 调用回调函数 从外部队列中获取数据包 把获取到的数据包放入packet中
         if (!getPacketFromQueue(&packet)) {
             // 没有数据包可用，短暂休眠避免空转
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -370,7 +379,7 @@ bool VideoDecoder::initSwsContext() {
     return true;
 }
 
-// 分配YUV输出缓冲区
+// 分配YUV输出缓冲区 默认YUV420P格式的帧大小和原始视频帧大小一致 如果不设定目标宽高 则使用原始视频宽高
 bool VideoDecoder::allocateYUVBuffer() {
     // 计算YUV420P格式所需的缓冲区大小
     yuv_buffer_size_ = av_image_get_buffer_size(AV_PIX_FMT_YUV420P, target_width_, target_height_, 1);

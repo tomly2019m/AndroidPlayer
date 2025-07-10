@@ -73,7 +73,7 @@ int Player::initializePlayer() {
         return -1;
     }
     
-    // 1. 创建数据包队列
+    // 1. 创建数据包队列 创建一个大小为100的队列 用于存储解复用器解复用的数据包
     packetQueue = std::make_unique<ThreadSafeQueue<AVPacket*>>(100); // 队列大小100
     if (!packetQueue) {
         LOGE(TAG, "Failed to create packet queue");
@@ -94,7 +94,7 @@ int Player::initializePlayer() {
         return -1;
     }
     
-    // 设置视频包回调
+    // 设置视频包回调 具体操作是 把解复用器解复用的数据包放入队列中
     demuxer->setVideoPacketCallback([this](AVPacket* packet) {
         this->onVideoPacket(packet);
     });
@@ -110,7 +110,7 @@ int Player::initializePlayer() {
     duration = static_cast<double>(demuxer->getDurationMs()) / 1000.0;
     LOGI(TAG, "Video duration: %.2f seconds", duration);
     
-    // 3. 创建并初始化视频解码器
+    // 3. 创建并初始化视频解码器 创建一个视频解码器 用于解码视频包
     videoDecoder = std::make_unique<VideoDecoder>();
     if (!videoDecoder) {
         LOGE(TAG, "Failed to create video decoder");
@@ -123,12 +123,12 @@ int Player::initializePlayer() {
         return -1;
     }
     
-    // 设置数据包获取回调
+    // 设置数据包获取回调 具体操作是 从队列中获取数据包 并放入packet中
     videoDecoder->setPacketGetCallback([this](AVPacket** packet) -> bool {
         return this->getPacketFromQueue(packet);
     });
     
-    // 设置YUV帧输出回调
+    // TODO 设置YUV帧输出回调 目前的回调操作是把YUV帧写入文件 后续修改为写入到渲染缓冲区中
     videoDecoder->setYUVFrameCallback([this](const VideoDecoder::YUVFrame& frame) {
         this->onYUVFrame(frame);
     });
