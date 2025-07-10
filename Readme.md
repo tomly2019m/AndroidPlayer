@@ -235,6 +235,64 @@ public:
    - 在TODO注释处预留队列缓冲器连接点
    - 支持后续添加音频流处理
 
+#### player的设计
+
+Player类采用**状态机+组件化**设计，作为播放器的核心控制器：
+
+##### 核心组件
+```cpp
+class Player {
+    enum PlayerState { IDLE, PLAYING, PAUSED, STOPPED, ERROR };
+    
+    // 核心方法
+    int setDataSource(const std::string& filePath);    // 设置数据源
+    int setSurface(JNIEnv* env, jobject surface);       // 设置视频渲染表面
+    int play();     // 开始播放
+    int pause();    // 暂停播放 
+    int stop();     // 停止播放
+    
+    // 状态和信息
+    PlayerState getState() const;
+    double getDuration() const;
+    double getPosition() const;
+};
+```
+
+#### java Player对象和c++ player对象绑定
+
+采用**JNI对象绑定**模式，实现Java层和C++层的一对一映射：
+
+##### 绑定机制
+```java
+// Java层
+public class Player {
+    private long nativeContext;  // 存储C++对象指针
+    
+    private native int nativePlay(String file, Surface surface);
+    private native void nativePause(boolean p);
+}
+```
+
+```cpp
+// C++层 - JNI实现
+static Player* getPlayerFromJava(JNIEnv* env, jobject thiz) {
+    jlong ptr = env->GetLongField(thiz, nativeContextField);
+    return reinterpret_cast<Player*>(ptr);  // 指针转换
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativePlay(JNIEnv *env, jobject thiz, jstring file, jobject surface) {
+    Player* player = getPlayerFromJava(env, thiz);  // 获取绑定的C++对象
+    // 设置数据源、Surface，调用play()
+}
+```
+
+##### 为什么这样设计
+- **一对一绑定**：每个Java Player对应唯一的C++ Player实例
+- **状态一致性**：操作的始终是同一个C++对象，避免状态混乱
+- **生命周期管理**：通过nativeContext管理C++对象生命周期
+
+
 
 
 
