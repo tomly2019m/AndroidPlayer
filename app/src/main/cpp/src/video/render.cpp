@@ -1,0 +1,754 @@
+//
+// Created by 唐良平 on 7/11/2025.
+//
+
+#include "video/render.h"
+#include "log.h"
+#include <string>
+#include <chrono>
+#include <cstring>
+
+#define TAG "VideoRender"
+
+// 顶点着色器源代码 (OpenGL ES 3.0)
+const char* VideoRender::vertex_shader_source_ = R"(
+    #version 300 es
+    in vec4 a_position;
+    in vec2 a_texcoord;
+    out vec2 v_texcoord;
+    
+    void main() {
+        gl_Position = a_position;
+        v_texcoord = a_texcoord;
+    }
+)";
+
+// 片段着色器源代码 - YUV420P到RGB转换 (OpenGL ES 3.0)
+const char* VideoRender::fragment_shader_source_ = R"(
+    #version 300 es
+    precision mediump float;
+    in vec2 v_texcoord;
+    uniform sampler2D y_texture;
+    uniform sampler2D u_texture;
+    uniform sampler2D v_texture;
+    
+    out vec4 fragColor;
+    
+    void main() {
+        float y = texture(y_texture, v_texcoord).r;
+        float u = texture(u_texture, v_texcoord).r - 0.5;
+        float v = texture(v_texture, v_texcoord).r - 0.5;
+        
+        // YUV to RGB conversion matrix (ITU-R BT.601)
+        float r = y + 1.402 * v;
+        float g = y - 0.344 * u - 0.714 * v;
+        float b = y + 1.772 * u;
+        
+        fragColor = vec4(r, g, b, 1.0);
+    }
+)";
+
+// 构造函数
+VideoRender::VideoRender() 
+    : state_(State::IDLE)
+    , should_stop_(false)
+    , should_pause_(false)
+    , video_width_(0)
+    , video_height_(0)
+    , size_changed_(false)
+    , render_thread_(nullptr)
+    , native_window_(nullptr)
+    , surface_ref_(nullptr)
+    , java_vm_(nullptr)
+    , egl_display_(EGL_NO_DISPLAY)
+    , egl_config_(nullptr)
+    , egl_context_(EGL_NO_CONTEXT)
+    , egl_surface_(EGL_NO_SURFACE)
+    , shader_program_(0)
+    , vertex_shader_(0)
+    , fragment_shader_(0)
+    , vbo_(0)
+    , vao_(0)
+    , y_texture_(0)
+    , u_texture_(0)
+    , v_texture_(0)
+    , position_location_(-1)
+    , texcoord_location_(-1)
+    , y_texture_location_(-1)
+    , u_texture_location_(-1)
+    , v_texture_location_(-1)
+    , yuv_frame_get_callback_(nullptr)
+    , render_complete_callback_(nullptr)
+    , rendered_frame_count_(0)
+    , dropped_frame_count_(0) {
+    
+    LOGI(TAG, "VideoRender created");
+}
+
+// 析构函数
+VideoRender::~VideoRender() {
+    stop();
+    cleanup();
+    LOGI(TAG, "VideoRender destroyed");
+}
+
+// 初始化渲染器
+bool VideoRender::init(JNIEnv* env, jobject surface, int width, int height) {
+    LOGI(TAG, "Initializing VideoRender with size: %dx%d", width, height);
+    
+    if (state_ != State::IDLE) {
+        LOGW(TAG, "VideoRender not in IDLE state");
+        return false;
+    }
+    
+    setState(State::PREPARING);
+    
+    // 保存视频尺寸
+    video_width_ = width;
+    video_height_ = height;
+    
+    // 获取JavaVM指针
+    if (env->GetJavaVM(&java_vm_) != JNI_OK) {
+        LOGE(TAG, "Failed to get JavaVM");
+        setState(State::ERROR);
+        return false;
+    }
+    
+    // 创建Surface的全局引用
+    surface_ref_ = env->NewGlobalRef(surface);
+    if (surface_ref_ == nullptr) {
+        LOGE(TAG, "Failed to create global reference for surface");
+        setState(State::ERROR);
+        return false;
+    }
+    
+    // 获取ANativeWindow
+    native_window_ = ANativeWindow_fromSurface(env, surface_ref_);
+    if (native_window_ == nullptr) {
+        LOGE(TAG, "Failed to get ANativeWindow from surface");
+        setState(State::ERROR);
+        return false;
+    }
+    
+    setState(State::IDLE);
+    LOGI(TAG, "VideoRender initialized successfully");
+    return true;
+}
+
+// 启动渲染线程
+bool VideoRender::start() {
+    LOGI(TAG, "Starting VideoRender");
+    
+    if (state_ != State::IDLE) {
+        LOGW(TAG, "VideoRender not in IDLE state");
+        return false;
+    }
+    
+    should_stop_ = false;
+    should_pause_ = false;
+    
+    try {
+        // 创建渲染线程
+        render_thread_ = std::make_unique<std::thread>(&VideoRender::renderThreadFunc, this);
+        setState(State::RUNNING);
+        LOGI(TAG, "VideoRender started successfully");
+        return true;
+    } catch (const std::exception& e) {
+        LOGE(TAG, "Failed to start render thread: %s", e.what());
+        setState(State::ERROR);
+        return false;
+    }
+}
+
+// 停止渲染线程
+void VideoRender::stop() {
+    LOGI(TAG, "Stopping VideoRender");
+    
+    if (state_ == State::STOPPED || state_ == State::IDLE) {
+        LOGW(TAG, "VideoRender already stopped");
+        return;
+    }
+    
+    // 设置停止标志
+    should_stop_ = true;
+    
+    // 唤醒可能在等待的线程
+    pause_cv_.notify_all();
+    
+    // 等待线程结束
+    if (render_thread_ && render_thread_->joinable()) {
+        render_thread_->join();
+        render_thread_.reset();
+    }
+    
+    setState(State::STOPPED);
+    LOGI(TAG, "VideoRender stopped");
+}
+
+// 暂停渲染
+void VideoRender::pause() {
+    LOGI(TAG, "Pausing VideoRender");
+    
+    if (state_ != State::RUNNING) {
+        LOGW(TAG, "VideoRender not in RUNNING state");
+        return;
+    }
+    
+    should_pause_ = true;
+    setState(State::PAUSED);
+    LOGI(TAG, "VideoRender paused");
+}
+
+// 恢复渲染
+void VideoRender::resume() {
+    LOGI(TAG, "Resuming VideoRender");
+    
+    if (state_ != State::PAUSED) {
+        LOGW(TAG, "VideoRender not in PAUSED state");
+        return;
+    }
+    
+    should_pause_ = false;
+    setState(State::RUNNING);
+    pause_cv_.notify_all();
+    LOGI(TAG, "VideoRender resumed");
+}
+
+// 获取当前状态
+VideoRender::State VideoRender::getState() const {
+    return state_;
+}
+
+// 是否正在运行
+bool VideoRender::isRunning() const {
+    State current_state = state_;
+    return current_state == State::RUNNING || current_state == State::PAUSED;
+}
+
+// 设置YUV帧获取回调
+void VideoRender::setYUVFrameGetCallback(YUVFrameGetCallback callback) {
+    yuv_frame_get_callback_ = callback;
+    LOGI(TAG, "YUV frame get callback set");
+}
+
+// 设置渲染完成回调
+void VideoRender::setRenderCompleteCallback(RenderCompleteCallback callback) {
+    render_complete_callback_ = callback;
+}
+
+// 获取已渲染帧数
+int64_t VideoRender::getRenderedFrameCount() const {
+    return rendered_frame_count_;
+}
+
+// 获取丢弃帧数
+int64_t VideoRender::getDroppedFrameCount() const {
+    return dropped_frame_count_;
+}
+
+// 设置视频尺寸
+void VideoRender::setVideoSize(int width, int height) {
+    if (width != video_width_ || height != video_height_) {
+        video_width_ = width;
+        video_height_ = height;
+        size_changed_ = true;
+        LOGI(TAG, "Video size changed to: %dx%d", width, height);
+    }
+}
+
+// 渲染线程主函数
+void VideoRender::renderThreadFunc() {
+    LOGI(TAG, "Render thread started");
+    
+    // 初始化EGL和OpenGL
+    if (!initEGL()) {
+        LOGE(TAG, "Failed to initialize EGL");
+        setState(State::ERROR);
+        return;
+    }
+    
+    if (!initOpenGL()) {
+        LOGE(TAG, "Failed to initialize OpenGL");
+        setState(State::ERROR);
+        return;
+    }
+    
+    // 主渲染循环
+    while (!should_stop_) {
+        // 检查暂停状态
+        if (should_pause_) {
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
+            continue;
+        }
+        
+        // 从外部队列获取YUV帧
+        YUVFrame* frame = nullptr;
+        if (!getYUVFrameFromQueue(&frame)) {
+            // 队列为空，短暂休眠避免空转
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        
+        // 检查帧数据是否有效
+        if (!frame || !frame->y_data || !frame->u_data || !frame->v_data) {
+            LOGW(TAG, "Invalid YUV frame data");
+            dropped_frame_count_++;
+            continue;
+        }
+        
+        // 处理尺寸变化
+        if (size_changed_ || frame->width != video_width_ || frame->height != video_height_) {
+            // 更新视频尺寸
+            video_width_ = frame->width;
+            video_height_ = frame->height;
+            
+            // 重新设置窗口大小
+            if (native_window_) {
+                ANativeWindow_setBuffersGeometry(native_window_, 
+                                                video_width_, video_height_, 
+                                                WINDOW_FORMAT_RGBA_8888);
+            }
+            
+            // 重新创建纹理
+            createYUVTextures();
+            size_changed_ = false;
+        }
+        
+        // 更新纹理并渲染
+        if (updateYUVTextures(*frame) && performRender()) {
+            rendered_frame_count_++;
+            
+            // 调用渲染完成回调
+            if (render_complete_callback_) {
+                render_complete_callback_(frame->pts);
+            }
+        } else {
+            dropped_frame_count_++;
+        }
+    }
+    
+    // 清理资源
+    cleanupOpenGL();
+    cleanupEGL();
+    
+    LOGI(TAG, "Render thread finished, rendered frames: %lld, dropped frames: %lld",
+         rendered_frame_count_.load(), dropped_frame_count_.load());
+}
+
+// 初始化EGL环境
+bool VideoRender::initEGL() {
+    // 获取EGL显示
+    egl_display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (egl_display_ == EGL_NO_DISPLAY) {
+        LOGE(TAG, "Failed to get EGL display");
+        return false;
+    }
+    
+    // 初始化EGL
+    if (!eglInitialize(egl_display_, nullptr, nullptr)) {
+        LOGE(TAG, "Failed to initialize EGL");
+        return false;
+    }
+    
+    // 配置EGL (OpenGL ES 3.0)
+    const EGLint config_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
+    
+    EGLint num_configs;
+    if (!eglChooseConfig(egl_display_, config_attribs, &egl_config_, 1, &num_configs)) {
+        LOGE(TAG, "Failed to choose EGL config");
+        return false;
+    }
+    
+    // 创建EGL上下文 (OpenGL ES 3.0)
+    const EGLint context_attribs[] = {
+        EGL_CONTEXT_CLIENT_VERSION, 3,
+        EGL_NONE
+    };
+    
+    egl_context_ = eglCreateContext(egl_display_, egl_config_, EGL_NO_CONTEXT, context_attribs);
+    if (egl_context_ == EGL_NO_CONTEXT) {
+        LOGE(TAG, "Failed to create EGL context");
+        return false;
+    }
+    
+    // 创建EGL表面
+    egl_surface_ = eglCreateWindowSurface(egl_display_, egl_config_, native_window_, nullptr);
+    if (egl_surface_ == EGL_NO_SURFACE) {
+        LOGE(TAG, "Failed to create EGL surface");
+        return false;
+    }
+    
+    // 绑定当前上下文
+    if (!eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_)) {
+        LOGE(TAG, "Failed to make EGL context current");
+        return false;
+    }
+    
+    LOGI(TAG, "EGL initialized successfully");
+    return true;
+}
+
+// 初始化OpenGL ES环境
+bool VideoRender::initOpenGL() {
+    LOGI(TAG, "Initializing OpenGL ES 3.0");
+    
+    // 创建着色器程序
+    if (!createShaderProgram()) {
+        LOGE(TAG, "Failed to create shader program");
+        return false;
+    }
+    
+    // 创建YUV纹理
+    if (!createYUVTextures()) {
+        LOGE(TAG, "Failed to create YUV textures");
+        return false;
+    }
+    
+    // 设置顶点数据
+    const float vertices[] = {
+        // 位置         纹理坐标
+        -1.0f, -1.0f,  0.0f, 1.0f,  // 左下
+         1.0f, -1.0f,  1.0f, 1.0f,  // 右下
+        -1.0f,  1.0f,  0.0f, 0.0f,  // 左上
+         1.0f,  1.0f,  1.0f, 0.0f   // 右上
+    };
+    
+    // 创建顶点缓冲对象
+    glGenBuffers(1, &vbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    
+    if (!checkGLError("Create VBO")) {
+        return false;
+    }
+    
+    // 获取着色器变量位置
+    position_location_ = glGetAttribLocation(shader_program_, "a_position");
+    texcoord_location_ = glGetAttribLocation(shader_program_, "a_texcoord");
+    y_texture_location_ = glGetUniformLocation(shader_program_, "y_texture");
+    u_texture_location_ = glGetUniformLocation(shader_program_, "u_texture");
+    v_texture_location_ = glGetUniformLocation(shader_program_, "v_texture");
+    
+    if (position_location_ == -1 || texcoord_location_ == -1 || 
+        y_texture_location_ == -1 || u_texture_location_ == -1 || 
+        v_texture_location_ == -1) {
+        LOGE(TAG, "Failed to get shader variable locations");
+        return false;
+    }
+    
+    // 设置清屏颜色
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    
+    LOGI(TAG, "OpenGL ES 3.0 initialized successfully");
+    return true;
+}
+
+// 创建并编译着色器程序
+bool VideoRender::createShaderProgram() {
+    // 编译顶点着色器
+    vertex_shader_ = compileShader(GL_VERTEX_SHADER, vertex_shader_source_);
+    if (vertex_shader_ == 0) {
+        LOGE(TAG, "Failed to compile vertex shader");
+        return false;
+    }
+    
+    // 编译片段着色器
+    fragment_shader_ = compileShader(GL_FRAGMENT_SHADER, fragment_shader_source_);
+    if (fragment_shader_ == 0) {
+        LOGE(TAG, "Failed to compile fragment shader");
+        return false;
+    }
+    
+    // 链接程序
+    shader_program_ = linkProgram(vertex_shader_, fragment_shader_);
+    if (shader_program_ == 0) {
+        LOGE(TAG, "Failed to link shader program");
+        return false;
+    }
+    
+    return true;
+}
+
+// 创建YUV纹理
+bool VideoRender::createYUVTextures() {
+    // 删除旧纹理
+    if (y_texture_ != 0) {
+        glDeleteTextures(1, &y_texture_);
+        glDeleteTextures(1, &u_texture_);
+        glDeleteTextures(1, &v_texture_);
+    }
+    
+    // 创建Y纹理
+    glGenTextures(1, &y_texture_);
+    glBindTexture(GL_TEXTURE_2D, y_texture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, video_width_, video_height_, 
+                 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+    
+    // 创建U纹理
+    glGenTextures(1, &u_texture_);
+    glBindTexture(GL_TEXTURE_2D, u_texture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, video_width_ / 2, video_height_ / 2, 
+                 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+    
+    // 创建V纹理
+    glGenTextures(1, &v_texture_);
+    glBindTexture(GL_TEXTURE_2D, v_texture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, video_width_ / 2, video_height_ / 2, 
+                 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, nullptr);
+    
+    if (!checkGLError("Create YUV textures")) {
+        return false;
+    }
+    
+    LOGI(TAG, "YUV textures created successfully");
+    return true;
+}
+
+// 更新YUV纹理数据
+bool VideoRender::updateYUVTextures(const YUVFrame& frame) {
+    // 更新Y纹理
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, y_texture_);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame.width, frame.height,
+                    GL_LUMINANCE, GL_UNSIGNED_BYTE, frame.y_data);
+    
+    // 更新U纹理
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, u_texture_);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame.width / 2, frame.height / 2,
+                    GL_LUMINANCE, GL_UNSIGNED_BYTE, frame.u_data);
+    
+    // 更新V纹理
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, v_texture_);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, frame.width / 2, frame.height / 2,
+                    GL_LUMINANCE, GL_UNSIGNED_BYTE, frame.v_data);
+    
+    return checkGLError("Update YUV textures");
+}
+
+// 执行OpenGL渲染
+bool VideoRender::performRender() {
+    // 清屏
+    glClear(GL_COLOR_BUFFER_BIT);
+    
+    // 使用着色器程序
+    glUseProgram(shader_program_);
+    
+    // 绑定纹理
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, y_texture_);
+    glUniform1i(y_texture_location_, 0);
+    
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, u_texture_);
+    glUniform1i(u_texture_location_, 1);
+    
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, v_texture_);
+    glUniform1i(v_texture_location_, 2);
+    
+    // 绑定顶点数据
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glVertexAttribPointer(position_location_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(position_location_);
+    
+    glVertexAttribPointer(texcoord_location_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), 
+                         (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(texcoord_location_);
+    
+    // 绘制
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    
+    // 交换缓冲区
+    if (!eglSwapBuffers(egl_display_, egl_surface_)) {
+        LOGE(TAG, "Failed to swap EGL buffers");
+        return false;
+    }
+    
+    return checkGLError("Render");
+}
+
+// 编译着色器
+GLuint VideoRender::compileShader(GLenum type, const char* source) {
+    GLuint shader = glCreateShader(type);
+    if (shader == 0) {
+        LOGE(TAG, "Failed to create shader");
+        return 0;
+    }
+    
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    
+    // 检查编译状态
+    GLint compiled;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        GLint info_length;
+        glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &info_length);
+        if (info_length > 0) {
+            char* info_log = new char[info_length];
+            glGetShaderInfoLog(shader, info_length, nullptr, info_log);
+            LOGE(TAG, "Shader compile error: %s", info_log);
+            delete[] info_log;
+        }
+        glDeleteShader(shader);
+        return 0;
+    }
+    
+    return shader;
+}
+
+// 链接着色器程序
+GLuint VideoRender::linkProgram(GLuint vertex_shader, GLuint fragment_shader) {
+    GLuint program = glCreateProgram();
+    if (program == 0) {
+        LOGE(TAG, "Failed to create program");
+        return 0;
+    }
+    
+    glAttachShader(program, vertex_shader);
+    glAttachShader(program, fragment_shader);
+    glLinkProgram(program);
+    
+    // 检查链接状态
+    GLint linked;
+    glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        GLint info_length;
+        glGetProgramiv(program, GL_INFO_LOG_LENGTH, &info_length);
+        if (info_length > 0) {
+            char* info_log = new char[info_length];
+            glGetProgramInfoLog(program, info_length, nullptr, info_log);
+            LOGE(TAG, "Program link error: %s", info_log);
+            delete[] info_log;
+        }
+        glDeleteProgram(program);
+        return 0;
+    }
+    
+    return program;
+}
+
+// 检查OpenGL错误
+bool VideoRender::checkGLError(const char* operation) {
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        LOGE(TAG, "OpenGL error after %s: 0x%x", operation, error);
+        return false;
+    }
+    return true;
+}
+
+// 从外部队列获取YUV帧
+bool VideoRender::getYUVFrameFromQueue(YUVFrame** frame) {
+    if (!yuv_frame_get_callback_) {
+        return false;
+    }
+    
+    return yuv_frame_get_callback_(frame);
+}
+
+// 清理OpenGL资源
+void VideoRender::cleanupOpenGL() {
+    if (y_texture_ != 0) {
+        glDeleteTextures(1, &y_texture_);
+        glDeleteTextures(1, &u_texture_);
+        glDeleteTextures(1, &v_texture_);
+        y_texture_ = u_texture_ = v_texture_ = 0;
+    }
+    
+    if (vbo_ != 0) {
+        glDeleteBuffers(1, &vbo_);
+        vbo_ = 0;
+    }
+    
+    if (shader_program_ != 0) {
+        glDeleteProgram(shader_program_);
+        shader_program_ = 0;
+    }
+    
+    if (vertex_shader_ != 0) {
+        glDeleteShader(vertex_shader_);
+        vertex_shader_ = 0;
+    }
+    
+    if (fragment_shader_ != 0) {
+        glDeleteShader(fragment_shader_);
+        fragment_shader_ = 0;
+    }
+    
+    LOGI(TAG, "OpenGL resources cleaned up");
+}
+
+// 清理EGL资源
+void VideoRender::cleanupEGL() {
+    if (egl_display_ != EGL_NO_DISPLAY) {
+        eglMakeCurrent(egl_display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        
+        if (egl_surface_ != EGL_NO_SURFACE) {
+            eglDestroySurface(egl_display_, egl_surface_);
+            egl_surface_ = EGL_NO_SURFACE;
+        }
+        
+        if (egl_context_ != EGL_NO_CONTEXT) {
+            eglDestroyContext(egl_display_, egl_context_);
+            egl_context_ = EGL_NO_CONTEXT;
+        }
+        
+        eglTerminate(egl_display_);
+        egl_display_ = EGL_NO_DISPLAY;
+    }
+    
+    LOGI(TAG, "EGL resources cleaned up");
+}
+
+// 清理所有资源
+void VideoRender::cleanup() {
+    // 清理ANativeWindow
+    if (native_window_ != nullptr) {
+        ANativeWindow_release(native_window_);
+        native_window_ = nullptr;
+    }
+    
+    // 清理Surface全局引用
+    if (surface_ref_ != nullptr && java_vm_ != nullptr) {
+        JNIEnv* env;
+        if (java_vm_->GetEnv((void**)&env, JNI_VERSION_1_6) == JNI_OK) {
+            env->DeleteGlobalRef(surface_ref_);
+        }
+        surface_ref_ = nullptr;
+    }
+    
+    LOGI(TAG, "VideoRender resources cleaned up");
+}
+
+// 设置状态
+void VideoRender::setState(State new_state) {
+    state_ = new_state;
+    LOGI(TAG, "VideoRender state changed to: %d", static_cast<int>(new_state));
+}
+
+
+

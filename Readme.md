@@ -6,6 +6,128 @@
 
 ![image-20250711083226524](Readme.assets/image-20250711083226524.png)
 
+#### 视频渲染器（VideoRender）的设计
+
+##### 设计概述
+
+基于VideoDecoder，设计并实现了对称的视频渲染器(`VideoRender`)。视频渲染器采用**独立线程+消费者模式+OpenGL ES硬件加速**的设计，负责将YUV帧通过GPU硬件加速渲染到Android Surface。
+
+##### 核心架构
+
+```
+外部YUVFrameQueue → VideoRender Thread → OpenGL ES → Android Surface
+                 (Consumer)             (GPU Render)
+```
+
+##### 关键设计特性
+
+**1. YUV帧数据结构（与解码器保持一致）**
+
+```cpp
+struct YUVFrame {
+    uint8_t* y_data, *u_data, *v_data;  // YUV分量数据指针
+    int y_linesize, u_linesize, v_linesize;  // 各分量行大小
+    int width, height;  // 视频尺寸
+    int64_t pts;       // 时间戳
+};
+```
+
+**2. 回调函数设计**
+```cpp
+// YUV帧获取回调（从外部队列获取YUV帧）
+using YUVFrameGetCallback = std::function<bool(YUVFrame**)>;
+
+// 渲染完成回调
+using RenderCompleteCallback = std::function<void(int64_t pts)>;
+```
+
+**3. OpenGL ES渲染管道**
+```cpp
+bool init(JNIEnv* env, jobject surface, int width, int height);
+void setYUVFrameGetCallback(YUVFrameGetCallback callback);  // 从外部队列获取帧
+void setRenderCompleteCallback(RenderCompleteCallback callback);  // 渲染完成通知
+```
+
+##### 核心实现要点
+
+**1. OpenGL ES 3.0着色器渲染**
+
+- **顶点着色器**：使用GLSL，处理四边形顶点变换和纹理坐标映射
+- **片段着色器**：实现YUV420P到RGB的颜色空间转换（ITU-R BT.601标准）
+- **三纹理绑定**：Y、U、V分量分别绑定到不同的纹理单元
+
+**2. YUV到RGB转换矩阵 (OpenGL ES 3.0)**
+```glsl
+// 片段着色器中的转换算法 (ES 3.0语法)
+#version 300 es
+precision mediump float;
+in vec2 v_texcoord;
+out vec4 fragColor;
+
+float y = texture(y_texture, v_texcoord).r;
+float u = texture(u_texture, v_texcoord).r - 0.5;
+float v = texture(v_texture, v_texcoord).r - 0.5;
+
+// ITU-R BT.601转换矩阵
+float r = y + 1.402 * v;
+float g = y - 0.344 * u - 0.714 * v;
+float b = y + 1.772 * u;
+fragColor = vec4(r, g, b, 1.0);
+```
+
+**3. 线程安全设计**
+```cpp
+void renderThreadFunc() {
+    while (!should_stop_) {
+        // 处理暂停状态
+        if (should_pause_) {
+            std::unique_lock<std::mutex> lock(state_mutex_);
+            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
+        }
+        
+        // 从外部队列获取YUV帧
+        YUVFrame* frame = nullptr;
+        if (getYUVFrameFromQueue(&frame)) {
+            // 更新纹理并渲染
+            updateYUVTextures(*frame);
+            performRender();
+        }
+    }
+}
+```
+
+**4. EGL环境管理**
+- **EGL显示初始化**：获取并配置EGL显示环境
+- **Surface绑定**：将EGL上下文绑定到Android Surface
+- **资源自动清理**：析构时自动释放EGL和OpenGL资源
+
+##### 使用示例
+
+```cpp
+// 创建视频渲染器
+auto videoRender = std::make_unique<VideoRender>();
+
+// 初始化渲染器（绑定到Android Surface）
+if (!videoRender->init(env, surface, video_width, video_height)) {
+    LOGE("Failed to initialize video renderer");
+    return;
+}
+
+// 设置YUV帧获取回调
+videoRender->setYUVFrameGetCallback([&](YUVFrame** frame) -> bool {
+    return yuvFrameQueue->tryDequeue(*frame);  // 从队列获取帧
+});
+
+// 设置渲染完成回调
+videoRender->setRenderCompleteCallback([&](int64_t pts) {
+    LOGD("Frame rendered, pts: %lld", pts);
+    // 更新播放位置，同步控制等
+});
+
+// 启动渲染线程
+videoRender->start();
+```
+
 
 
 
