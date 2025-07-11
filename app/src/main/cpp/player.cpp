@@ -347,45 +347,69 @@ int Player::stop() {
         return 0;
     }
     
-    // 按正确顺序停止：先渲染器，然后解码器，最后解复用器
-    // 1. 先停止渲染器 - 停止屏幕显示
-    if (videoRender) {
-        videoRender->stop();
-        LOGI(TAG, "VideoRender stopped");
+    // 优化停止策略：先暂停所有线程，清空队列，再停止所有线程
+    
+    // 第一阶段：暂停所有线程，让它们停止处理但不销毁
+    LOGI(TAG, "Phase 1: Pausing all threads");
+    if (demuxer && demuxer->isRunning()) {
+        demuxer->pause();
+        LOGI(TAG, "Demuxer paused");
     }
     
-    // 2. 然后停止解码器 - 停止处理数据包
-    if (videoDecoder) {
-        videoDecoder->stop();
-        LOGI(TAG, "VideoDecoder stopped");
+    if (videoDecoder && videoDecoder->isRunning()) {
+        videoDecoder->pause();
+        LOGI(TAG, "VideoDecoder paused");
     }
     
-    // 3. 最后停止解复用器 - 停止读取文件
+    if (videoRender && videoRender->isRunning()) {
+        videoRender->pause();
+        LOGI(TAG, "VideoRender paused");
+    }
+    
+    // 短暂等待确保所有线程都进入暂停状态
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    
+    // 第二阶段：在线程暂停状态下安全清空队列
+    LOGI(TAG, "Phase 2: Clearing queues while threads are paused");
+    if (packetQueue) {
+        AVPacket* packet = nullptr;
+        int packetCount = 0;
+        while (packetQueue->tryDequeue(packet)) {
+            if (packet) {
+                av_packet_free(&packet);
+                packetCount++;
+            }
+        }
+        LOGI(TAG, "Packet queue cleared: %d packets released", packetCount);
+    }
+    
+    if (yuvFrameQueue) {
+        VideoDecoder::YUVFrame* frame = nullptr;
+        int frameCount = 0;
+        while (yuvFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freeYUVFrame(frame);
+                frameCount++;
+            }
+        }
+        LOGI(TAG, "YUV frame queue cleared: %d frames released", frameCount);
+    }
+    
+    // 第三阶段：停止所有线程
+    LOGI(TAG, "Phase 3: Stopping all threads");
     if (demuxer) {
         demuxer->stop();
         LOGI(TAG, "Demuxer stopped");
     }
     
-    // 清空数据包队列
-    if (packetQueue) {
-        AVPacket* packet = nullptr;
-        // 使用非阻塞方式清空队列
-        while (packetQueue->tryDequeue(packet)) {
-            if (packet) {
-                av_packet_free(&packet);
-            }
-        }
+    if (videoDecoder) {
+        videoDecoder->stop();
+        LOGI(TAG, "VideoDecoder stopped");
     }
     
-    // 清空YUV帧队列
-    if (yuvFrameQueue) {
-        VideoDecoder::YUVFrame* frame = nullptr;
-        // 使用非阻塞方式清空队列
-        while (yuvFrameQueue->tryDequeue(frame)) {
-            if (frame) {
-                freeYUVFrame(frame);
-            }
-        }
+    if (videoRender) {
+        videoRender->stop();
+        LOGI(TAG, "VideoRender stopped");
     }
     
     // 关闭YUV文件
@@ -598,6 +622,11 @@ bool Player::getPacketFromQueue(AVPacket** packet) {
         return false;
     }
     
+    // 如果播放器已停止或者不在播放状态，不再提供数据包
+    if (currentState == STOPPED || currentState == ERROR || currentState == IDLE) {
+        return false;
+    }
+    
     AVPacket* packetItem = nullptr;
     if (packetQueue->tryDequeue(packetItem)) {
         *packet = packetItem;
@@ -717,6 +746,11 @@ bool Player::getYUVFrameFromQueue(VideoRender::YUVFrame** frame) {
         return false;
     }
     
+    // 如果播放器已停止或者不在播放状态，不再提供帧
+    if (currentState == STOPPED || currentState == ERROR || currentState == IDLE) {
+        return false;
+    }
+    
     VideoDecoder::YUVFrame* decoderFrame = nullptr;
     if (yuvFrameQueue->tryDequeue(decoderFrame)) {
         // 将解码器帧格式转换为渲染器帧格式
@@ -820,6 +854,7 @@ VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame
     
     return renderFrame;
 }
+
 
 
 

@@ -26,9 +26,14 @@ public class Player {
         mSurface = surface;
     }
     public void start() {
+        Log.i("Player", "Starting playback: " + fileUri);
+        
+        // 确保每次都重新从头开始播放
         nativePlay(fileUri, mSurface);
         mState = PlayerState.Playing;
         duration = nativeGetDuration();
+        
+        Log.i("Player", "Playback started, duration: " + duration + " seconds");
     }
     public void pause(boolean p) {
         nativePause(p);
@@ -39,8 +44,10 @@ public class Player {
         }
     }
     public void stop() {
+        Log.i("Player", "Stopping playback");
         nativeStop();
         mState = PlayerState.End;
+        Log.i("Player", "Playback stopped, state: " + mState);
     }
     public void seek(double position) {
         // 设置Seeking状态
@@ -63,8 +70,18 @@ public class Player {
         }
     }
     public double getProgress() {
-//        Log.i("getProgress", nativeGetPosition() + " " + duration);
-        return nativeGetPosition() / duration;
+        // 如果播放器已停止，直接返回0
+        if (mState == PlayerState.End || mState == PlayerState.None) {
+            return 0.0;
+        }
+        
+        // 避免除以0的情况
+        if (duration <= 0) {
+            return 0.0;
+        }
+        
+        double progress = nativeGetPosition() / duration;
+        return Math.max(0.0, Math.min(1.0, progress)); // 确保进度在0-1之间
     }
     public PlayerState getState() {
         return mState;

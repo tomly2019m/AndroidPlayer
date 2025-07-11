@@ -104,32 +104,48 @@ public class MainActivity extends AppCompatActivity {
         Button play = findViewById(R.id.button);
         play.setText("播放");
         play.setOnClickListener(v -> {
+            Log.i(TAG, "Play button clicked, current state: " + player.getState());
             switch (player.getState()) {
                 case None:
                 case End:
+                    Log.i(TAG, "Starting playback from beginning");
                     player.start();
-                    if (!progressThread.isAlive())
+                    if (!progressThread.isAlive()) {
                         progressThread.start();
+                        Log.i(TAG, "Progress thread started");
+                    }
                     play.setText("暂停");
                     break;
                 case Playing:
+                    Log.i(TAG, "Pausing playback");
                     player.pause(true);
                     play.setText("播放");
                     break;
                 case Paused:
+                    Log.i(TAG, "Resuming playback");
                     player.pause(false);
                     play.setText("暂停");
                     break;
+                case Seeking:
+                    Log.i(TAG, "Player is seeking, ignoring play button");
+                    break;
                 default:
+                    Log.w(TAG, "Unknown player state: " + player.getState());
                     break;
             }
         });
 
         Button stop = findViewById(R.id.button2);
         stop.setOnClickListener(v -> {
+            Log.i(TAG, "Stop button clicked");
             player.stop();
             play.setText("播放");
             setSeekBar(0);
+            
+            // 重置用户拖动状态
+            isUserSeeking = false;
+            
+            Log.i(TAG, "Player stopped, state: " + player.getState());
         });
 
         Button speed = findViewById(R.id.button3);
@@ -170,10 +186,6 @@ public class MainActivity extends AppCompatActivity {
             public void onStartTrackingTouch(SeekBar seekBar) {
                 Log.i("SeekBar", "User started dragging");
                 isUserSeeking = true;
-                // 可以选择暂停播放器，避免在拖动时被进度更新覆盖
-                // if (player.getState() == Player.PlayerState.Playing) {
-                //     player.pause(true);
-                // }
             }
 
             @Override
@@ -182,10 +194,6 @@ public class MainActivity extends AppCompatActivity {
                 isUserSeeking = false;
                 // 只在用户放手时执行seek操作
                 player.seek((double) seekBar.getProgress() / 100);
-                // 如果之前暂停了播放器，可以选择恢复播放
-                // if (player.getState() == Player.PlayerState.Paused) {
-                //     player.pause(false);
-                // }
             }
         });
     }

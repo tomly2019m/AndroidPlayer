@@ -440,15 +440,76 @@ if (elapsed_ms < frame_duration_ms_) {
 
 出现这个问题的原因是当进度条变动时，就会调用`seek`函数，而`seek`会导致正在正常处理的线程触发重置操作，线程来不及释放资源，导致程序内存泄漏，从而崩溃。
 
+原来的实现
+
+```java
+@Override
+public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+    if (fromUser) {
+        player.seek((double) seekBar.getProgress() / 100);
+    }
+} //当发生进度条移动就seek 导致崩溃
+```
+
+
+
 **解决方案**
 
-修改进度条拖动的逻辑，当用户**离手**时再触发`seek`函数，当用户仍处于拖动状态时，不执行`seek`。
+修改进度条拖动的逻辑，当用户**离手**时再触发`seek`函数，当用户仍处于拖动状态时，不执行`seek`。代码
 
+```java
+mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
 
+    @Override
+    public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+        if (fromUser) {
+            // 用户拖动时只记录位置，不执行seek
+            Log.i("onProgressChanged", "User dragging to: " + progress + "%");
+            // 这里可以选择显示预览位置，但不实际跳转
+        }
+    }
 
+    @Override
+    public void onStartTrackingTouch(SeekBar seekBar) {
+        Log.i("SeekBar", "User started dragging");
+        isUserSeeking = true;
+    }
 
+    @Override
+    public void onStopTrackingTouch(SeekBar seekBar) {
+        Log.i("SeekBar", "User stopped dragging, seeking to: " + seekBar.getProgress() + "%");
+        isUserSeeking = false;
+        // 只在用户放手时执行seek操作
+        player.seek((double) seekBar.getProgress() / 100);
+    }
+});
+}
+```
 
+**调用stop函数 发生了死循环**
 
+日志信息
+
+```
+2025-07-11 15:52:01.541  8251-8251  AndroidPlayer           com.example.androidplayer            I  Stop button clicked
+2025-07-11 15:52:01.541  8251-8251  Player                  com.example.androidplayer            I  Stopping playback
+2025-07-11 15:52:01.541  8251-8251  NativeLib               com.example.androidplayer            I  nativeStop called
+2025-07-11 15:52:01.541  8251-8251  Native Player           com.example.androidplayer            I  Player::stop() called
+2025-07-11 15:52:01.541  8251-8251  VideoRender             com.example.androidplayer            I  Stopping VideoRender
+2025-07-11 15:52:01.565  8251-8280  VideoRender             com.example.androidplayer            I  OpenGL resources cleaned up
+2025-07-11 15:52:01.568  8251-8280  VideoRender             com.example.androidplayer            I  EGL resources cleaned up
+2025-07-11 15:52:01.568  8251-8280  VideoRender             com.example.androidplayer            I  Render thread finished, rendered frames: 119, dropped frames: 0
+2025-07-11 15:52:01.576  8251-8251  VideoRender             com.example.androidplayer            I  VideoRender state changed to: 4
+2025-07-11 15:52:01.576  8251-8251  VideoRender             com.example.androidplayer            I  VideoRender stopped
+2025-07-11 15:52:01.576  8251-8251  Native Player           com.example.androidplayer            I  VideoRender stopped
+2025-07-11 15:52:01.576  8251-8251  VideoDecoder            com.example.androidplayer            I  Stopping VideoDecoder
+```
+
+从日志中发现，没有打印`Player Stoped`，说明在调用stop函数时，发生了阻塞。经过分析，发现问题在于线程的stop方式，当player调用某个组件的stop方法时，该线程会使用join等待数据全部消耗完，但是由于player的stop逻辑是先停渲染器，再停别的，这会导致帧缓冲不断有新帧进入，但是又没有消耗手段，从而引发阻塞。
+
+**解决方案**
+
+player stop时，先**暂停**，**清空所有缓冲队列**，然后在stop线程时，引入超时，当超过指定时间之后，直接结束线程。
 
 
 

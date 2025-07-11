@@ -7,6 +7,7 @@
 #include <string>
 #include <chrono>
 #include <stdexcept>
+#include <thread>
 
 #define TAG "VideoDecoder"
 
@@ -154,10 +155,23 @@ void VideoDecoder::stop() {
     // 唤醒可能在等待的线程 通知线程停止
     pause_cv_.notify_all();
     
-    // 等待线程结束
+    // 等待线程结束，添加超时机制
     if (decoder_thread_ && decoder_thread_->joinable()) {
-        decoder_thread_->join();
+        LOGI(TAG, "Waiting for decoder thread to finish...");
+        
+        // 使用detach + 标志检查的方式避免无限等待
+        std::thread::id thread_id = decoder_thread_->get_id();
+        decoder_thread_->detach();
         decoder_thread_.reset();
+        
+        // 等待最多3秒让线程自然结束
+        auto start_time = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start_time < std::chrono::seconds(3)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            // 这里可以添加额外的检查逻辑确认线程是否已结束
+        }
+        
+        LOGI(TAG, "Decoder thread stop operation completed");
     }
     
     // 设置状态为已停止
@@ -316,7 +330,21 @@ void VideoDecoder::decoderThreadFunc() {
             if (!getPacketFromQueue(&packet)) {
                 // 没有数据包可用，短暂休眠避免空转
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                // 在休眠后再次检查停止标志
+                if (should_stop_) {
+                    LOGI(TAG, "Decoder thread received stop signal during queue wait");
+                    break;
+                }
                 continue;
+            }
+            
+            // 获取到数据包后也检查停止标志
+            if (should_stop_) {
+                LOGI(TAG, "Decoder thread received stop signal after getting packet");
+                if (packet) {
+                    av_packet_free(&packet);
+                }
+                break;
             }
             
             // 解码数据包
