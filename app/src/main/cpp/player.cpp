@@ -20,7 +20,7 @@ Player::Player() : currentState(IDLE), nativeSurface(nullptr),
 
 // 析构函数
 Player::~Player() {
-    cleanup();
+    stop();
     LOGI(TAG, "Player destroyed");
 }
 
@@ -420,7 +420,9 @@ int Player::stop() {
     
     setState(STOPPED);
     currentPosition = 0.0;
-    
+
+    // 清理资源
+    cleanup();
     LOGI(TAG, "Player stopped");
     return 0;
 }
@@ -702,9 +704,6 @@ void Player::writeYUVFrame(const VideoDecoder::YUVFrame& frame) {
 
 // 清理资源
 void Player::cleanup() {
-    // 停止所有组件
-    stop();
-    
     // 清理组件
     videoRender.reset();
     videoDecoder.reset();

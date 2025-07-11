@@ -125,8 +125,18 @@ Java_com_example_androidplayer_Player_nativeStop(JNIEnv *env, jobject thiz) {
         LOGE(TAG, "Player instance is null");
         return -1;
     }
+    // 先停止播放器
+    int ret = player->stop();
     
-    return player->stop();
+    // 销毁C++对象
+    LOGI(TAG, "Deleting Player object in nativeStop");
+    delete player;
+    
+    // 清空Java对象中的指针绑定
+    setPlayerToJava(env, thiz, nullptr);
+    LOGI(TAG, "Player object destroyed and Java binding cleared");
+    
+    return ret;
 }
 
 extern "C"
