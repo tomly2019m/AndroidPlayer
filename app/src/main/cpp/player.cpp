@@ -113,8 +113,8 @@ int Player::initializePlayer() {
     }
     LOGI(TAG, "Packet queue created");
     
-    // 1.5. 创建YUV帧队列 创建一个大小为30的队列 用于存储解码器输出的YUV帧
-    yuvFrameQueue = std::make_unique<ThreadSafeQueue<VideoDecoder::YUVFrame*>>(30); // 队列大小30
+    // 1.5. 创建YUV帧队列 创建一个大小为100的队列 用于存储解码器输出的YUV帧
+    yuvFrameQueue = std::make_unique<ThreadSafeQueue<VideoDecoder::YUVFrame*>>(100); // 队列大小100
     if (!yuvFrameQueue) {
         LOGE(TAG, "Failed to create YUV frame queue");
         return -1;
@@ -573,12 +573,13 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
         if (timeBase.num > 0 && timeBase.den > 0) {
             // 将PTS转换为秒：PTS * timeBase = 实际时间(秒)
             currentPosition = static_cast<double>(frame.pts) * timeBase.num / timeBase.den;
+            // LOGI(TAG, "currentPosition: %f %f", currentPosition, duration);
         } else {
             // 如果时间基无效，使用帧率估算（备用方案）
             AVRational frameRate = demuxer->getVideoFrameRate();
             if (frameRate.num > 0 && frameRate.den > 0) {
                 double frameDuration = static_cast<double>(frameRate.den) / frameRate.num;
-                currentPosition += frameDuration;
+                //currentPosition += frameDuration;
             }
         }
     }
@@ -820,16 +821,7 @@ VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame
     return renderFrame;
 }
 
-// 释放渲染帧内存
-void Player::freeRenderFrame(VideoRender::YUVFrame* frame) {
-    if (frame) {
-        // 现在需要释放所有内存，因为renderFrame有独立的内存空间
-        delete[] frame->y_data;
-        delete[] frame->u_data;
-        delete[] frame->v_data;
-        delete frame;
-    }
-}
+
 
 
 

@@ -6,6 +6,14 @@
 
 ![image-20250711083226524](Readme.assets/image-20250711083226524.png)
 
+**视频播放流程**
+
+
+
+
+
+
+
 #### 视频渲染器（VideoRender）的设计
 
 ##### 设计概述
@@ -397,6 +405,60 @@ if (elapsed_ms < frame_duration_ms_) {
 为什么要**最后暂停解码器**？
 
 因为需要掐断数据的来源，否则会导致数据不断在buffer中累加
+
+**拖动进度条程序崩溃**
+
+当快速拖动进度条时，程序发生崩溃，问题日志
+
+```sh
+2025-07-11 15:13:00.391  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=73728, dts=73728, size=377
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A  Cmdline: com.example.androidplayer
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A  pid: 7325, tid: 7356, name: e.androidplayer  >>> com.example.androidplayer <<<
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #00 pc 0000000000450e49  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #01 pc 000000000044fff2  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #02 pc 000000000044f76f  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000) (ff_h264_execute_decode_slices+143)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #03 pc 00000000004587a4  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #04 pc 0000000000313ac8  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #05 pc 000000000031393c  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libffmpeg-tlp.so (offset 0x58c000) (avcodec_send_packet+188)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #06 pc 000000000008c6bb  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libandroidplayer.so (offset 0x1a8c000) (VideoDecoder::decodePacket(AVPacket*)+91) (BuildId: 7b04e0929eeb93706ef3d814e5b2f64706206645)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #07 pc 000000000008bf12  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libandroidplayer.so (offset 0x1a8c000) (VideoDecoder::decoderThreadFunc()+402) (BuildId: 7b04e0929eeb93706ef3d814e5b2f64706206645)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #08 pc 000000000008d73d  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libandroidplayer.so (offset 0x1a8c000) (BuildId: 7b04e0929eeb93706ef3d814e5b2f64706206645)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #09 pc 000000000008d68d  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libandroidplayer.so (offset 0x1a8c000) (BuildId: 7b04e0929eeb93706ef3d814e5b2f64706206645)
+2025-07-11 15:13:00.391  7394-7394  DEBUG                   crash_dump64                         A        #10 pc 000000000008d362  /data/app/~~J8saOt6Ion-f0HPMtgkN2g==/com.example.androidplayer-4QPLC5VpmZsuER4HP2BCHg==/base.apk!libandroidplayer.so (offset 0x1a8c000) (BuildId: 7b04e0929eeb93706ef3d814e5b2f64706206645)
+2025-07-11 15:13:00.394  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=74752, dts=74752, size=364
+2025-07-11 15:13:00.395  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read video packet: pts=20992, dts=20992, size=24
+2025-07-11 15:13:00.398  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=75776, dts=75776, size=371
+2025-07-11 15:13:00.399  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=76800, dts=76800, size=361
+2025-07-11 15:13:00.404  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read video packet: pts=22016, dts=21504, size=24
+2025-07-11 15:13:00.407  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=77824, dts=77824, size=385
+2025-07-11 15:13:00.408  7325-7355  AndroidPlayer           com.example.androidplayer            D  Read audio packet: pts=78848, dts=78848, size=390
+2025-07-11 15:13:00.440   756-876   InputDispatcher         system_server                        E  channel 'ff66efe com.example.androidplayer/com.example.androidplayer.MainActivity' ~ Channel is unrecoverably broken and will be disposed!
+---------------------------- PROCESS ENDED (7325) for package com.example.androidplayer ---------------------------- 
+```
+
+**问题分析**
+
+出现这个问题的原因是当进度条变动时，就会调用`seek`函数，而`seek`会导致正在正常处理的线程触发重置操作，线程来不及释放资源，导致程序内存泄漏，从而崩溃。
+
+**解决方案**
+
+修改进度条拖动的逻辑，当用户**离手**时再触发`seek`函数，当用户仍处于拖动状态时，不执行`seek`。
+
+
+
+
+
+
+
+
+
+---
+
+
+
+**<font size=30 color=red>以下内容不在day2的要求范围内</font>**
+
+---
 
 
 

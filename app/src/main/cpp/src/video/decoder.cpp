@@ -6,6 +6,7 @@
 #include "log.h"
 #include <string>
 #include <chrono>
+#include <stdexcept>
 
 #define TAG "VideoDecoder"
 
@@ -288,37 +289,55 @@ void VideoDecoder::decoderThreadFunc() {
     LOGI(TAG, "Decoder thread started");
     
     while (!should_stop_) {
-        // 检查暂停状态
-        if (should_pause_) {
-            std::unique_lock<std::mutex> lock(state_mutex_);
-            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
-            continue;
-        }
-        
-        // 检查刷新状态
-        if (should_flush_) {
-            LOGI(TAG, "Flushing decoder");
-            // 刷新缓冲区 清空解码器缓冲区
-            avcodec_flush_buffers(codec_context_);
-            should_flush_ = false;
-            setState(State::RUNNING);
-            continue;
-        }
-        
-        // 从外部队列获取数据包
-        AVPacket* packet = nullptr;
+        try {
+            // 检查暂停状态
+            if (should_pause_) {
+                std::unique_lock<std::mutex> lock(state_mutex_);
+                pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
+                continue;
+            }
+            
+            // 检查刷新状态
+            if (should_flush_) {
+                LOGI(TAG, "Flushing decoder");
+                // 刷新缓冲区 清空解码器缓冲区
+                if (codec_context_) {
+                    avcodec_flush_buffers(codec_context_);
+                }
+                should_flush_ = false;
+                setState(State::RUNNING);
+                continue;
+            }
+            
+            // 从外部队列获取数据包
+            AVPacket* packet = nullptr;
 
-        // 调用回调函数 从外部队列中获取数据包 把获取到的数据包放入packet中
-        if (!getPacketFromQueue(&packet)) {
-            // 没有数据包可用，短暂休眠避免空转
+            // 调用回调函数 从外部队列中获取数据包 把获取到的数据包放入packet中
+            if (!getPacketFromQueue(&packet)) {
+                // 没有数据包可用，短暂休眠避免空转
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            
+            // 解码数据包
+            if (packet && decodePacket(packet)) {
+                // 接收解码后的帧并转换为YUV
+                receiveFrames();
+            }
+            
+            // *** 重要：必须释放数据包内存，避免内存泄漏和崩溃 ***
+            if (packet) {
+                av_packet_free(&packet);
+                packet = nullptr;
+            }
+        } catch (const std::exception& e) {
+            LOGE(TAG, "Exception in decoder thread: %s", e.what());
+            // 继续运行，不要因为单个异常而终止整个线程
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-        
-        // 解码数据包
-        if (packet && decodePacket(packet)) {
-            // 接收解码后的帧并转换为YUV
-            receiveFrames();
+        } catch (...) {
+            LOGE(TAG, "Unknown exception in decoder thread");
+            // 继续运行，不要因为异常而终止整个线程
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
     
@@ -416,7 +435,21 @@ bool VideoDecoder::allocateYUVBuffer() {
 
 // 解码单个数据包
 bool VideoDecoder::decodePacket(AVPacket* packet) {
+    // 增强参数验证
     if (!packet || !codec_context_) {
+        LOGW(TAG, "Invalid packet or codec context");
+        return false;
+    }
+    
+    // 检查数据包的有效性
+    if (packet->size <= 0 || !packet->data) {
+        LOGW(TAG, "Invalid packet data: size=%d, data=%p", packet->size, packet->data);
+        return false;
+    }
+    
+    // 检查解码器状态
+    if (state_ != State::RUNNING) {
+        LOGW(TAG, "Decoder not in running state: %d", static_cast<int>(state_.load()));
         return false;
     }
     
@@ -427,8 +460,10 @@ bool VideoDecoder::decodePacket(AVPacket* packet) {
             LOGW(TAG, "Decoder is not ready to accept packet");
         } else if (ret == AVERROR_EOF) {
             LOGI(TAG, "Decoder reached EOF");
+        } else if (ret == AVERROR_INVALIDDATA) {
+            LOGW(TAG, "Invalid data in packet, skipping");
         } else {
-            LOGE(TAG, "Error sending packet to decoder: %s", av_err2str(ret));
+            LOGE(TAG, "Error sending packet to decoder: %s (ret=%d)", av_err2str(ret), ret);
         }
         return false;
     }
@@ -573,18 +608,21 @@ void VideoDecoder::reset() {
         return;
     }
     
-    // 1. 刷新解码器缓冲区
+    // 使用互斥锁确保线程安全
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    
+    // 1. 设置刷新标志，让解码线程在下次循环时执行刷新
+    should_flush_ = true;
+    
+    // 2. 刷新解码器缓冲区（立即执行，确保状态一致性）
     if (codec_context_) {
         avcodec_flush_buffers(codec_context_);
-        LOGI(TAG, "Decoder buffers flushed");
+        LOGI(TAG, "Decoder buffers flushed immediately");
     }
     
-    // 2. 重置统计计数器
+    // 3. 重置统计计数器
     decoded_frame_count_ = 0;
     dropped_frame_count_ = 0;
-    
-    // 3. 重置状态标志
-    should_flush_ = false;
     
     LOGI(TAG, "VideoDecoder reset completed");
 }

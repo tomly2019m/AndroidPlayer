@@ -32,6 +32,7 @@ public class MainActivity extends AppCompatActivity {
     private Player player;
     private Handler mHandler;
     private SeekBar mSeekBar;
+    private boolean isUserSeeking = false;  // 标记用户是否正在拖动SeekBar
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,7 +87,13 @@ public class MainActivity extends AppCompatActivity {
             int progress;
             while (true) {
                 progress = (int) Math.round(player.getProgress() * 100);
-                setSeekBar(progress);
+//                Log.i("progress", "current progress: " + progress);
+                
+                // 只有在用户没有拖动SeekBar时才更新进度
+                if (!isUserSeeking) {
+                    setSeekBar(progress);
+                }
+                
                 try {
                     Thread.sleep(500);
                 } catch (InterruptedException e) {
@@ -149,21 +156,36 @@ public class MainActivity extends AppCompatActivity {
         });
 
         mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser) {
-                    Log.i("onProgressChanged", progress + " " + (double) progress / 100);
-                    player.seek((double) progress / 100);
+                    // 用户拖动时只记录位置，不执行seek
+                    Log.i("onProgressChanged", "User dragging to: " + progress + "%");
+                    // 这里可以选择显示预览位置，但不实际跳转
                 }
             }
+            
             @Override
             public void onStartTrackingTouch(SeekBar seekBar) {
-
+                Log.i("SeekBar", "User started dragging");
+                isUserSeeking = true;
+                // 可以选择暂停播放器，避免在拖动时被进度更新覆盖
+                // if (player.getState() == Player.PlayerState.Playing) {
+                //     player.pause(true);
+                // }
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-
+                Log.i("SeekBar", "User stopped dragging, seeking to: " + seekBar.getProgress() + "%");
+                isUserSeeking = false;
+                // 只在用户放手时执行seek操作
+                player.seek((double) seekBar.getProgress() / 100);
+                // 如果之前暂停了播放器，可以选择恢复播放
+                // if (player.getState() == Player.PlayerState.Paused) {
+                //     player.pause(false);
+                // }
             }
         });
     }

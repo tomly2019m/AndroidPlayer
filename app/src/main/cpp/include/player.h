@@ -92,5 +92,4 @@ private:
     VideoDecoder::YUVFrame* copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame);  // 复制YUV帧
     void freeYUVFrame(VideoDecoder::YUVFrame* frame);   // 释放YUV帧内存
     VideoRender::YUVFrame* convertToRenderFrame(const VideoDecoder::YUVFrame* decoderFrame); // 转换为渲染帧格式
-    void freeRenderFrame(VideoRender::YUVFrame* frame); // 释放渲染帧内存
 };

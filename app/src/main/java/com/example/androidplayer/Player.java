@@ -1,4 +1,5 @@
 package com.example.androidplayer;
+import android.util.Log;
 import android.view.Surface;
 
 import androidx.core.util.Pair;
@@ -62,6 +63,7 @@ public class Player {
         }
     }
     public double getProgress() {
+//        Log.i("getProgress", nativeGetPosition() + " " + duration);
         return nativeGetPosition() / duration;
     }
     public PlayerState getState() {
