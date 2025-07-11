@@ -4,6 +4,7 @@
 #include "demuxer/demuxer.h"
 #include "util/queue.h"
 #include "video/decoder.h"
+#include "video/render.h"
 #include <string>
 #include <jni.h>
 #include <fstream>
@@ -56,9 +57,11 @@ private:
     // 核心组件
     std::unique_ptr<Demuxer> demuxer;                    // 解复用器
     std::unique_ptr<VideoDecoder> videoDecoder;          // 视频解码器
+    std::unique_ptr<VideoRender> videoRender;            // 视频渲染器
     std::unique_ptr<ThreadSafeQueue<AVPacket*>> packetQueue;  // 数据包队列
+    std::unique_ptr<ThreadSafeQueue<VideoDecoder::YUVFrame*>> yuvFrameQueue;  // YUV帧队列
     
-    // 输出文件
+    // 输出文件 (保留但不使用)
     std::ofstream yuvFile;                               // YUV输出文件流
     std::string yuvFilePath;                             // YUV文件路径
     
@@ -70,12 +73,21 @@ private:
     // 回调函数
     void onVideoPacket(AVPacket* packet);               // 视频包回调
     void onYUVFrame(const VideoDecoder::YUVFrame& frame); // YUV帧回调
+    void onRenderComplete(int64_t pts);                 // 渲染完成回调
     
     // 队列操作
     bool getPacketFromQueue(AVPacket** packet);         // 从队列获取数据包
     void putPacketToQueue(AVPacket* packet);            // 向队列添加数据包
+    bool getYUVFrameFromQueue(VideoRender::YUVFrame** frame);  // 从YUV队列获取帧
+    void putYUVFrameToQueue(VideoDecoder::YUVFrame* frame);    // 向YUV队列添加帧
     
-    // 文件操作
+    // 文件操作 (保留但不使用)
     bool initYUVFile();                                 // 初始化YUV输出文件
     void writeYUVFrame(const VideoDecoder::YUVFrame& frame); // 写入YUV帧到文件
+    
+    // YUV帧转换和清理
+    VideoDecoder::YUVFrame* copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame);  // 复制YUV帧
+    void freeYUVFrame(VideoDecoder::YUVFrame* frame);   // 释放YUV帧内存
+    VideoRender::YUVFrame* convertToRenderFrame(const VideoDecoder::YUVFrame* decoderFrame); // 转换为渲染帧格式
+    void freeRenderFrame(VideoRender::YUVFrame* frame); // 释放渲染帧内存
 };

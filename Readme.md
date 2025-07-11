@@ -33,6 +33,7 @@ struct YUVFrame {
 ```
 
 **2. 回调函数设计**
+
 ```cpp
 // YUV帧获取回调（从外部队列获取YUV帧）
 using YUVFrameGetCallback = std::function<bool(YUVFrame**)>;
@@ -42,6 +43,7 @@ using RenderCompleteCallback = std::function<void(int64_t pts)>;
 ```
 
 **3. OpenGL ES渲染管道**
+
 ```cpp
 bool init(JNIEnv* env, jobject surface, int width, int height);
 void setYUVFrameGetCallback(YUVFrameGetCallback callback);  // 从外部队列获取帧
@@ -128,7 +130,23 @@ videoRender->setRenderCompleteCallback([&](int64_t pts) {
 videoRender->start();
 ```
 
+#### 遇到的问题和解决方案
 
+**编译着色器报错**
+
+![image-20250711101933899](Readme.assets/image-20250711101933899.png)
+
+**解决方案**
+
+修改着色器关于版本的定义 把版本定义放在第一行
+
+![image-20250711102342069](Readme.assets/image-20250711102342069.png)
+
+**播放速度不对**
+
+原视频长度为47s 但是在播放器上播放的速度只有10几秒 显然时间对不上，因该是时间同步没做好
+
+**解决方案**
 
 
 

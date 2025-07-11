@@ -53,11 +53,34 @@ int Player::setSurface(JNIEnv* env, jobject surface) {
         return -1;
     }
     
+    // 清理之前的Surface引用
+    if (nativeSurface != nullptr) {
+        env->DeleteGlobalRef(nativeSurface);
+    }
+    
     // 创建全局引用
     nativeSurface = env->NewGlobalRef(surface);
     if (nativeSurface == nullptr) {
         LOGE(TAG, "Failed to create global reference for surface");
         return -1;
+    }
+    
+    // 如果VideoRender已经创建且VideoDecoder已经初始化，则立即初始化渲染器
+    if (videoRender && videoDecoder && videoDecoder->getWidth() > 0 && videoDecoder->getHeight() > 0) {
+        if (!videoRender->init(env, nativeSurface, videoDecoder->getWidth(), videoDecoder->getHeight())) {
+            LOGE(TAG, "Failed to initialize video render");
+            return -1;
+        }
+        LOGI(TAG, "Video render initialized after surface set");
+        
+        // 设置回调
+        videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
+            return this->getYUVFrameFromQueue(frame);
+        });
+        
+        videoRender->setRenderCompleteCallback([this](int64_t pts) {
+            this->onRenderComplete(pts);
+        });
     }
     
     LOGI(TAG, "Surface set successfully");
@@ -80,6 +103,14 @@ int Player::initializePlayer() {
         return -1;
     }
     LOGI(TAG, "Packet queue created");
+    
+    // 1.5. 创建YUV帧队列 创建一个大小为30的队列 用于存储解码器输出的YUV帧
+    yuvFrameQueue = std::make_unique<ThreadSafeQueue<VideoDecoder::YUVFrame*>>(30); // 队列大小30
+    if (!yuvFrameQueue) {
+        LOGE(TAG, "Failed to create YUV frame queue");
+        return -1;
+    }
+    LOGI(TAG, "YUV frame queue created");
     
     // 2. 创建并初始化解复用器
     demuxer = std::make_unique<Demuxer>();
@@ -128,12 +159,46 @@ int Player::initializePlayer() {
         return this->getPacketFromQueue(packet);
     });
     
-    // TODO 设置YUV帧输出回调 目前的回调操作是把YUV帧写入文件 后续修改为写入到渲染缓冲区中
+    // 设置YUV帧输出回调 修改为将YUV帧放入队列而不是写入文件
     videoDecoder->setYUVFrameCallback([this](const VideoDecoder::YUVFrame& frame) {
         this->onYUVFrame(frame);
     });
     
-    // 4. 初始化YUV输出文件
+    // 4. 创建并初始化视频渲染器
+    videoRender = std::make_unique<VideoRender>();
+    if (!videoRender) {
+        LOGE(TAG, "Failed to create video render");
+        return -1;
+    }
+    
+    // 如果已经设置了Surface，则初始化渲染器
+    if (nativeSurface != nullptr && javaVM != nullptr) {
+        JNIEnv* env;
+        if (javaVM->GetEnv((void**)&env, JNI_VERSION_1_6) == JNI_OK) {
+            if (!videoRender->init(env, nativeSurface, videoDecoder->getWidth(), videoDecoder->getHeight())) {
+                LOGE(TAG, "Failed to initialize video render");
+                return -1;
+            }
+            LOGI(TAG, "Video render initialized successfully");
+            
+            // 设置YUV帧获取回调 从YUV队列中获取帧进行渲染
+            videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
+                return this->getYUVFrameFromQueue(frame);
+            });
+            
+            // 设置渲染完成回调
+            videoRender->setRenderCompleteCallback([this](int64_t pts) {
+                this->onRenderComplete(pts);
+            });
+        } else {
+            LOGE(TAG, "Failed to get JNI environment for render initialization");
+            return -1;
+        }
+    } else {
+        LOGW(TAG, "Surface not set, render will be initialized when surface is available");
+    }
+    
+    // 5. 初始化YUV输出文件 (保留但不使用)
     if (!initYUVFile()) {
         LOGE(TAG, "Failed to initialize YUV output file");
         return -1;
@@ -160,6 +225,9 @@ int Player::play() {
         // 从暂停状态恢复播放
         demuxer->resume();
         videoDecoder->resume();
+        if (videoRender) {
+            videoRender->resume();
+        }
         setState(PLAYING);
         LOGI(TAG, "Resume playing from paused state");
         return 0;
@@ -188,8 +256,15 @@ int Player::play() {
         return -1;
     }
     
+    // 启动渲染线程
+    if (videoRender && !videoRender->start()) {
+        LOGE(TAG, "Failed to start video render");
+        setState(ERROR);
+        return -1;
+    }
+    
     setState(PLAYING);
-    LOGI(TAG, "Start playing - Demuxer and VideoDecoder threads started");
+    LOGI(TAG, "Start playing - Demuxer, VideoDecoder and VideoRender threads started");
     
     return 0;
 }
@@ -203,12 +278,15 @@ int Player::pause() {
         return -1;
     }
     
-    // 暂停解复用和解码
+    // 暂停解复用、解码和渲染
     if (demuxer) {
         demuxer->pause();
     }
     if (videoDecoder) {
         videoDecoder->pause();
+    }
+    if (videoRender) {
+        videoRender->pause();
     }
     
     setState(PAUSED);
@@ -226,7 +304,10 @@ int Player::stop() {
         return 0;
     }
     
-    // 停止解码器和解复用器
+    // 停止渲染器、解码器和解复用器
+    if (videoRender) {
+        videoRender->stop();
+    }
     if (videoDecoder) {
         videoDecoder->stop();
     }
@@ -234,13 +315,24 @@ int Player::stop() {
         demuxer->stop();
     }
     
-    // 清空队列
+    // 清空数据包队列
     if (packetQueue) {
         AVPacket* packet = nullptr;
         // 使用非阻塞方式清空队列
         while (packetQueue->tryDequeue(packet)) {
             if (packet) {
                 av_packet_free(&packet);
+            }
+        }
+    }
+    
+    // 清空YUV帧队列
+    if (yuvFrameQueue) {
+        VideoDecoder::YUVFrame* frame = nullptr;
+        // 使用非阻塞方式清空队列
+        while (yuvFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freeYUVFrame(frame);
             }
         }
     }
@@ -291,8 +383,14 @@ void Player::onVideoPacket(AVPacket* packet) {
 
 // YUV帧回调（从解码器接收YUV帧）
 void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
-    // 写入YUV数据到文件
-    writeYUVFrame(frame);
+    // 将YUV帧放入队列供渲染器使用
+    VideoDecoder::YUVFrame* frameCopy = copyYUVFrame(frame);
+    if (frameCopy) {
+        putYUVFrameToQueue(frameCopy);
+    }
+    
+    // 可选：同时写入YUV数据到文件用于调试 (保留但可注释掉)
+    // writeYUVFrame(frame);
     
     // 更新播放位置
     if (frame.pts != AV_NOPTS_VALUE && demuxer) {
@@ -300,6 +398,13 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
         // 简化处理，假设每帧递增
         currentPosition += 1.0 / 25.0; // 假设25fps
     }
+}
+
+// 渲染完成回调
+void Player::onRenderComplete(int64_t pts) {
+    // 渲染完成后的处理，可以用于同步和统计
+    // 目前简单处理，后续可以添加音视频同步逻辑
+    LOGI(TAG, "Frame rendered, PTS: %lld", pts);
 }
 
 // 从队列获取数据包
@@ -387,9 +492,21 @@ void Player::cleanup() {
     stop();
     
     // 清理组件
+    videoRender.reset();
     videoDecoder.reset();
     demuxer.reset();
     packetQueue.reset();
+    
+    // 清理YUV帧队列
+    if (yuvFrameQueue) {
+        VideoDecoder::YUVFrame* frame = nullptr;
+        while (yuvFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freeYUVFrame(frame);
+            }
+        }
+        yuvFrameQueue.reset();
+    }
     
     // 清理Surface的全局引用
     if (nativeSurface != nullptr && javaVM != nullptr) {
@@ -407,6 +524,127 @@ void Player::cleanup() {
 void Player::setState(PlayerState state) {
     currentState = state;
     LOGI(TAG, "Player state changed to: %d", state);
+}
+
+// 从YUV队列获取帧
+bool Player::getYUVFrameFromQueue(VideoRender::YUVFrame** frame) {
+    if (!yuvFrameQueue) {
+        return false;
+    }
+    
+    VideoDecoder::YUVFrame* decoderFrame = nullptr;
+    if (yuvFrameQueue->tryDequeue(decoderFrame)) {
+        // 将解码器帧格式转换为渲染器帧格式
+        *frame = convertToRenderFrame(decoderFrame);
+        // 释放原始解码器帧
+        freeYUVFrame(decoderFrame);
+        return (*frame != nullptr);
+    }
+    
+    return false;
+}
+
+// 向YUV队列添加帧
+void Player::putYUVFrameToQueue(VideoDecoder::YUVFrame* frame) {
+    if (!yuvFrameQueue || !frame) {
+        if (frame) {
+            freeYUVFrame(frame);
+        }
+        return;
+    }
+    
+    try {
+        // 添加YUV帧到队列（会自动等待队列有空间）
+        yuvFrameQueue->enqueue(frame);
+    } catch (const std::exception& e) {
+        LOGE(TAG, "Error enqueuing YUV frame: %s", e.what());
+        freeYUVFrame(frame);
+    }
+}
+
+// 复制YUV帧
+VideoDecoder::YUVFrame* Player::copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame) {
+    VideoDecoder::YUVFrame* newFrame = new VideoDecoder::YUVFrame();
+    
+    // 复制基本信息
+    newFrame->width = srcFrame.width;
+    newFrame->height = srcFrame.height;
+    newFrame->pts = srcFrame.pts;
+    newFrame->y_linesize = srcFrame.y_linesize;
+    newFrame->u_linesize = srcFrame.u_linesize;
+    newFrame->v_linesize = srcFrame.v_linesize;
+    
+    // 计算所需内存大小
+    int y_size = srcFrame.y_linesize * srcFrame.height;
+    int u_size = srcFrame.u_linesize * (srcFrame.height / 2);
+    int v_size = srcFrame.v_linesize * (srcFrame.height / 2);
+    
+    // 分配内存
+    newFrame->y_data = new uint8_t[y_size];
+    newFrame->u_data = new uint8_t[u_size];
+    newFrame->v_data = new uint8_t[v_size];
+    
+    // 复制数据
+    memcpy(newFrame->y_data, srcFrame.y_data, y_size);
+    memcpy(newFrame->u_data, srcFrame.u_data, u_size);
+    memcpy(newFrame->v_data, srcFrame.v_data, v_size);
+    
+    return newFrame;
+}
+
+// 释放YUV帧内存
+void Player::freeYUVFrame(VideoDecoder::YUVFrame* frame) {
+    if (frame) {
+        delete[] frame->y_data;
+        delete[] frame->u_data;
+        delete[] frame->v_data;
+        delete frame;
+    }
+}
+
+// 转换为渲染帧格式
+VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame* decoderFrame) {
+    if (!decoderFrame) {
+        return nullptr;
+    }
+    
+    VideoRender::YUVFrame* renderFrame = new VideoRender::YUVFrame();
+    
+    // 计算所需内存大小
+    int y_size = decoderFrame->y_linesize * decoderFrame->height;
+    int u_size = decoderFrame->u_linesize * (decoderFrame->height / 2);
+    int v_size = decoderFrame->v_linesize * (decoderFrame->height / 2);
+    
+    // 为渲染帧分配独立的内存空间
+    renderFrame->y_data = new uint8_t[y_size];
+    renderFrame->u_data = new uint8_t[u_size];
+    renderFrame->v_data = new uint8_t[v_size];
+    
+    // 复制数据
+    memcpy(renderFrame->y_data, decoderFrame->y_data, y_size);
+    memcpy(renderFrame->u_data, decoderFrame->u_data, u_size);
+    memcpy(renderFrame->v_data, decoderFrame->v_data, v_size);
+    
+    // 复制属性
+    renderFrame->y_linesize = decoderFrame->y_linesize;
+    renderFrame->u_linesize = decoderFrame->u_linesize;
+    renderFrame->v_linesize = decoderFrame->v_linesize;
+    renderFrame->width = decoderFrame->width;
+    renderFrame->height = decoderFrame->height;
+    renderFrame->pts = decoderFrame->pts;
+    
+    return renderFrame;
+}
+
+// 释放渲染帧内存
+void Player::freeRenderFrame(VideoRender::YUVFrame* frame) {
+    if (frame) {
+        // 现在需要释放所有内存，因为renderFrame有独立的内存空间
+        delete[] frame->y_data;
+        delete[] frame->u_data;
+        delete[] frame->v_data;
+        delete frame;
+    }
 }
 
 

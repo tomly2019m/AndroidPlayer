@@ -11,41 +11,39 @@
 #define TAG "VideoRender"
 
 // 顶点着色器源代码 (OpenGL ES 3.0)
-const char* VideoRender::vertex_shader_source_ = R"(
-    #version 300 es
-    in vec4 a_position;
-    in vec2 a_texcoord;
-    out vec2 v_texcoord;
-    
-    void main() {
-        gl_Position = a_position;
-        v_texcoord = a_texcoord;
-    }
+const char* VideoRender::vertex_shader_source_ = R"(#version 300 es
+in vec4 a_position;
+in vec2 a_texcoord;
+out vec2 v_texcoord;
+
+void main() {
+    gl_Position = a_position;
+    v_texcoord = a_texcoord;
+}
 )";
 
 // 片段着色器源代码 - YUV420P到RGB转换 (OpenGL ES 3.0)
-const char* VideoRender::fragment_shader_source_ = R"(
-    #version 300 es
-    precision mediump float;
-    in vec2 v_texcoord;
-    uniform sampler2D y_texture;
-    uniform sampler2D u_texture;
-    uniform sampler2D v_texture;
+const char* VideoRender::fragment_shader_source_ = R"(#version 300 es
+precision mediump float;
+in vec2 v_texcoord;
+uniform sampler2D y_texture;
+uniform sampler2D u_texture;
+uniform sampler2D v_texture;
+
+out vec4 fragColor;
+
+void main() {
+    float y = texture(y_texture, v_texcoord).r;
+    float u = texture(u_texture, v_texcoord).r - 0.5;
+    float v = texture(v_texture, v_texcoord).r - 0.5;
     
-    out vec4 fragColor;
+    // YUV to RGB conversion matrix (ITU-R BT.601)
+    float r = y + 1.402 * v;
+    float g = y - 0.344 * u - 0.714 * v;
+    float b = y + 1.772 * u;
     
-    void main() {
-        float y = texture(y_texture, v_texcoord).r;
-        float u = texture(u_texture, v_texcoord).r - 0.5;
-        float v = texture(v_texture, v_texcoord).r - 0.5;
-        
-        // YUV to RGB conversion matrix (ITU-R BT.601)
-        float r = y + 1.402 * v;
-        float g = y - 0.344 * u - 0.714 * v;
-        float b = y + 1.772 * u;
-        
-        fragColor = vec4(r, g, b, 1.0);
-    }
+    fragColor = vec4(r, g, b, 1.0);
+}
 )";
 
 // 构造函数
@@ -294,6 +292,13 @@ void VideoRender::renderThreadFunc() {
         if (!frame || !frame->y_data || !frame->u_data || !frame->v_data) {
             LOGW(TAG, "Invalid YUV frame data");
             dropped_frame_count_++;
+            // 释放无效帧的内存
+            if (frame) {
+                delete[] frame->y_data;
+                delete[] frame->u_data;
+                delete[] frame->v_data;
+                delete frame;
+            }
             continue;
         }
         
@@ -326,6 +331,12 @@ void VideoRender::renderThreadFunc() {
         } else {
             dropped_frame_count_++;
         }
+        
+        // 渲染完成后释放YUV帧内存
+        delete[] frame->y_data;
+        delete[] frame->u_data;
+        delete[] frame->v_data;
+        delete frame;
     }
     
     // 清理资源

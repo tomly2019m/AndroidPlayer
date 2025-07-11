@@ -148,6 +148,18 @@ public:
      */
     bool hasAudioStream() const;
 
+    /**
+     * 获取视频流时间基
+     * @return 时间基，如果没有视频流则返回{0, 1}
+     */
+    AVRational getVideoTimeBase() const;
+
+    /**
+     * 获取视频流帧率
+     * @return 帧率，如果没有视频流则返回{0, 1}
+     */
+    AVRational getVideoFrameRate() const;
+
 private:
     /**
      * 解复用线程主函数
