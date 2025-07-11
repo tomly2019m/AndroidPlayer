@@ -42,7 +42,24 @@ public class Player {
         mState = PlayerState.End;
     }
     public void seek(double position) {
-        nativeSeek(position);
+        // 设置Seeking状态
+        PlayerState originalState = mState;
+        mState = PlayerState.Seeking;
+        
+        int result = nativeSeek(position);
+        
+        if (result == 0) {
+            // Seek成功，恢复原状态（除非原来是End状态）
+            if (originalState != PlayerState.End) {
+                mState = originalState;
+            } else {
+                mState = PlayerState.Paused; // Seek后暂停
+            }
+        } else {
+            // Seek失败，恢复原状态
+            mState = originalState;
+            throw new RuntimeException("Seek failed with error code: " + result);
+        }
     }
     public double getProgress() {
         return nativeGetPosition() / duration;

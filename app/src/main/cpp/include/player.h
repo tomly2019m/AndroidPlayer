@@ -38,6 +38,9 @@ public:
     int pause();    // 暂停播放，返回0表示成功，负数表示错误
     int stop();     // 停止播放
     
+    // 播放位置控制
+    int seek(double position);  // 跳转到指定位置(秒)，返回0表示成功，负数表示错误
+    
     // 获取当前播放状态
     PlayerState getState() const;
     

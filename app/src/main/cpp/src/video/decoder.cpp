@@ -564,4 +564,29 @@ bool VideoDecoder::getPacketFromQueue(AVPacket** packet) {
     return packet_get_callback_(packet);
 }
 
+// 重置解码器状态（用于seek操作）
+void VideoDecoder::reset() {
+    LOGI(TAG, "Resetting VideoDecoder for seek operation");
+    
+    if (state_ == State::IDLE || state_ == State::STOPPED) {
+        LOGW(TAG, "VideoDecoder not running, cannot reset");
+        return;
+    }
+    
+    // 1. 刷新解码器缓冲区
+    if (codec_context_) {
+        avcodec_flush_buffers(codec_context_);
+        LOGI(TAG, "Decoder buffers flushed");
+    }
+    
+    // 2. 重置统计计数器
+    decoded_frame_count_ = 0;
+    dropped_frame_count_ = 0;
+    
+    // 3. 重置状态标志
+    should_flush_ = false;
+    
+    LOGI(TAG, "VideoDecoder reset completed");
+}
+
 

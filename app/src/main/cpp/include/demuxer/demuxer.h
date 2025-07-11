@@ -83,6 +83,13 @@ public:
     void resume();
 
     /**
+     * 跳转到指定时间位置
+     * @param timestamp_ms 目标时间位置(毫秒)
+     * @return 是否成功跳转
+     */
+    bool seek(int64_t timestamp_ms);
+
+    /**
      * 获取当前状态
      * @return 当前状态
      */

@@ -130,6 +130,178 @@ videoRender->setRenderCompleteCallback([&](int64_t pts) {
 videoRender->start();
 ```
 
+#### 视频跳转的实现
+
+##### 设计概述
+
+视频跳转功能实现了基于**百分比进度**的精确跳转，支持在播放时间轴上任意位置的快速定位。采用**多层协同处理**的架构，确保跳转过程的稳定性和准确性。
+
+##### 核心架构
+
+```
+Java Layer (0.0-1.0) → JNI Layer → Player Layer → 多组件协同跳转
+                      (百分比)     (时间转换)     (状态管理+清理+定位)
+```
+
+##### 技术实现要点
+
+**百分比到时间戳转换**
+
+```cpp
+// Player::seek(double position) - position为百分比(0.0-1.0)
+int Player::seek(double position) {
+    // 参数验证：确保百分比在有效范围内
+    if (position < 0.0 || position > 1.0) {
+        LOGE(TAG, "Invalid seek position: %.2f (must be between 0.0 and 1.0)", position);
+        return -1;
+    }
+    
+    // 百分比转换为实际时间点
+    double targetTimeSeconds = 0.0;
+    if (duration > 0.0) {
+        targetTimeSeconds = position * duration;  // 关键转换逻辑
+    } else {
+        LOGE(TAG, "Cannot seek: duration is unknown");
+        return -1;
+    }
+    
+    LOGI(TAG, "Converting position %.2f%% to time %.2f seconds (duration: %.2f)", 
+         position * 100, targetTimeSeconds, duration);
+```
+
+**多层组件协同工作流程**
+
+```
+播放状态检查  →   组件暂停 → 缓冲区清理    →  文件跳转  →  状态重置 → 播放恢复
+     ↓           ↓         ↓                ↓          ↓         ↓
+State Validate → Pause → Clear Queues → Demuxer Seek → Reset → Resume
+```
+
+##### 核心实现步骤
+
+**第一步：缓冲区清理**
+
+```cpp
+// 清空数据包队列 - 避免旧数据干扰
+if (packetQueue) {
+    AVPacket* packet = nullptr;
+    while (packetQueue->tryDequeue(packet)) {
+        if (packet) {
+            av_packet_free(&packet);  // 释放内存
+        }
+    }
+}
+
+// 清空YUV帧队列 - 避免旧帧显示
+if (yuvFrameQueue) {
+    VideoDecoder::YUVFrame* frame = nullptr;
+    while (yuvFrameQueue->tryDequeue(frame)) {
+        if (frame) {
+            freeYUVFrame(frame);  // 释放YUV帧内存
+        }
+    }
+}
+```
+
+**第二步：跳转**
+
+```cpp
+// 时间戳转换：秒 → 毫秒
+int64_t timestamp_ms = static_cast<int64_t>(targetTimeSeconds * 1000);
+
+// FFmpeg文件跳转：使用BACKWARD标志跳转到关键帧
+if (!demuxer || !demuxer->seek(timestamp_ms)) {
+    LOGE(TAG, "Failed to seek to position %.2f seconds", targetTimeSeconds);
+    return -1;
+}
+```
+
+**第三步：组件状态重置**
+
+```cpp
+// 解码器状态重置 - 清空内部缓冲区
+if (videoDecoder) {
+    videoDecoder->reset();  // 调用avcodec_flush_buffers()
+}
+
+// 渲染器时间重置 - 重新初始化时间控制
+if (videoRender) {
+    videoRender->resetTiming();  // 重置first_pts和时间状态
+}
+
+// 更新当前播放位置
+currentPosition = targetTimeSeconds;
+```
+
+##### Demuxer层的跳转实现
+
+```cpp
+bool Demuxer::seek(int64_t timestamp_ms) {
+    if (!format_context_ || video_stream_index_ == -1) {
+        DEFAULT_LOGE("Invalid state for seeking");
+        return false;
+    }
+    
+    // 转换为FFmpeg时间基
+    int64_t seek_target = av_rescale_q(timestamp_ms, AV_TIME_BASE_Q, 
+                                      format_context_->streams[video_stream_index_]->time_base);
+    
+    // 跳转到关键帧（向后查找最近的I帧）
+    int result = av_seek_frame(format_context_, video_stream_index_, 
+                              seek_target, AVSEEK_FLAG_BACKWARD);
+    
+    if (result < 0) {
+        DEFAULT_LOGE("av_seek_frame failed: %s", av_err2str(result));
+        return false;
+    }
+    
+    DEFAULT_LOGI("Successfully seeked to timestamp: %lld ms", timestamp_ms);
+    return true;
+}
+```
+
+##### JNI和Java层集成
+
+**JNI层处理**：
+
+```cpp
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeSeek(JNIEnv *env, jobject thiz, jdouble position) {
+    LOGI(TAG, "nativeSeek called - position: %.2f%% (%.2f/1.0)", position * 100, position);
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+    return player->seek(static_cast<double>(position));
+}
+```
+
+**Java层状态管理**：
+```java
+public void seek(double position) {
+    // 设置Seeking状态
+    PlayerState originalState = mState;
+    mState = PlayerState.Seeking;
+    
+    int result = nativeSeek(position);
+    
+    if (result == 0) {
+        // Seek成功，恢复原状态（除非原来是End状态）
+        if (originalState != PlayerState.End) {
+            mState = originalState;
+        } else {
+            mState = PlayerState.Paused; // Seek后暂停
+        }
+    } else {
+        // Seek失败，恢复原状态
+        mState = originalState;
+        throw new RuntimeException("Seek failed with error code: " + result);
+    }
+}
+```
+
 #### 遇到的问题和解决方案
 
 **编译着色器报错**
@@ -225,6 +397,8 @@ if (elapsed_ms < frame_duration_ms_) {
 为什么要**最后暂停解码器**？
 
 因为需要掐断数据的来源，否则会导致数据不断在buffer中累加
+
+
 
 #### 解复用器音频扩展设计与实现
 

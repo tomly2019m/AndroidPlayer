@@ -105,6 +105,11 @@ public:
     void flush();
 
     /**
+     * 重置解码器状态（用于seek操作）
+     */
+    void reset();
+
+    /**
      * 获取当前状态
      * @return 当前状态
      */

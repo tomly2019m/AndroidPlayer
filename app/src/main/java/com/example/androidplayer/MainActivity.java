@@ -151,10 +151,11 @@ public class MainActivity extends AppCompatActivity {
         mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                if (fromUser)
+                if (fromUser) {
+                    Log.i("onProgressChanged", progress + " " + (double) progress / 100);
                     player.seek((double) progress / 100);
+                }
             }
-
             @Override
             public void onStartTrackingTouch(SeekBar seekBar) {
 

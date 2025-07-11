@@ -152,3 +152,36 @@ Java_com_example_androidplayer_Player_nativeGetPosition(JNIEnv *env, jobject thi
     
     return player->getPosition();
 }
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeSeek(JNIEnv *env, jobject thiz, jdouble position) {
+    LOGI(TAG, "nativeSeek called - position: %.2f%% (%.2f/1.0)", position * 100, position);
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+    
+    int result = player->seek(static_cast<double>(position));
+    if (result == 0) {
+        LOGI(TAG, "nativeSeek completed successfully");
+    } else {
+        LOGE(TAG, "nativeSeek failed with error: %d", result);
+    }
+    
+    return result;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeSetSpeed(JNIEnv *env, jobject thiz, jfloat speed) {
+    LOGI(TAG, "nativeSetSpeed called - speed: %.2f (not implemented)", speed);
+    
+    // TODO: 实现播放速度控制功能
+    // 当前版本暂不支持播放速度控制
+    
+    LOGW(TAG, "nativeSetSpeed not implemented yet");
+    return -1; // 返回错误码表示功能未实现
+}

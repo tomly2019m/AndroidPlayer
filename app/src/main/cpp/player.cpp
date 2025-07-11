@@ -401,6 +401,129 @@ int Player::stop() {
     return 0;
 }
 
+// 跳转到指定位置
+int Player::seek(double position) {
+    LOGI(TAG, "Player::seek() called - position: %.2f%% (%.2f/1.0)", position * 100, position);
+    
+    // 检查参数有效性（position应该是百分比：0.0 到 1.0）
+    if (position < 0.0 || position > 1.0) {
+        LOGE(TAG, "Invalid seek position: %.2f (must be between 0.0 and 1.0)", position);
+        return -1;
+    }
+    
+    // 检查播放器状态
+    if (currentState == IDLE || currentState == ERROR) {
+        LOGE(TAG, "Cannot seek in current state: %d", currentState);
+        return -1;
+    }
+    
+    // 将百分比转换为实际时间点
+    double targetTimeSeconds = 0.0;
+    if (duration > 0.0) {
+        targetTimeSeconds = position * duration;
+    } else {
+        LOGE(TAG, "Cannot seek: duration is unknown (%.2f)", duration);
+        return -1;
+    }
+    
+    LOGI(TAG, "Converting position %.2f%% to time %.2f seconds (duration: %.2f)", 
+         position * 100, targetTimeSeconds, duration);
+    
+    // 记录原始状态，以便seek后恢复
+    PlayerState originalState = currentState;
+    
+    // 1. 如果正在播放，先暂停所有组件
+    if (originalState == PLAYING) {
+        LOGI(TAG, "Pausing components for seek operation");
+        
+        // 按暂停顺序：渲染器 -> 解复用器 -> 解码器
+        if (videoRender) {
+            videoRender->pause();
+        }
+        if (demuxer) {
+            demuxer->pause();
+        }
+        if (videoDecoder) {
+            videoDecoder->pause();
+        }
+    }
+    
+    // 2. 清空队列缓冲区
+    LOGI(TAG, "Clearing queue buffers");
+    
+    // 清空数据包队列
+    if (packetQueue) {
+        AVPacket* packet = nullptr;
+        while (packetQueue->tryDequeue(packet)) {
+            if (packet) {
+                av_packet_free(&packet);
+            }
+        }
+    }
+    
+    // 清空YUV帧队列
+    if (yuvFrameQueue) {
+        VideoDecoder::YUVFrame* frame = nullptr;
+        while (yuvFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freeYUVFrame(frame);
+            }
+        }
+    }
+    
+    // 3. 执行文件跳转
+    LOGI(TAG, "Performing file seek to %.2f seconds", targetTimeSeconds);
+    int64_t timestamp_ms = static_cast<int64_t>(targetTimeSeconds * 1000);
+    
+    if (!demuxer || !demuxer->seek(timestamp_ms)) {
+        LOGE(TAG, "Failed to seek to position %.2f seconds", targetTimeSeconds);
+        
+        // 如果seek失败，尝试恢复原状态
+        if (originalState == PLAYING) {
+            // 恢复播放
+            if (videoDecoder) videoDecoder->resume();
+            if (demuxer) demuxer->resume();
+            if (videoRender) videoRender->resume();
+        }
+        return -1;
+    }
+    
+    // 4. 重置各组件状态
+    LOGI(TAG, "Resetting component states");
+    
+    // 重置解码器状态
+    if (videoDecoder) {
+        videoDecoder->reset();
+    }
+    
+    // 重置渲染器时间状态
+    if (videoRender) {
+        videoRender->resetTiming();
+    }
+    
+    // 5. 更新当前播放位置
+    currentPosition = targetTimeSeconds;
+    
+    // 6. 如果原来是播放状态，恢复播放
+    if (originalState == PLAYING) {
+        LOGI(TAG, "Resuming playback after seek");
+        
+        // 按恢复顺序：解码器 -> 解复用器 -> 渲染器
+        if (videoDecoder) {
+            videoDecoder->resume();
+        }
+        if (demuxer) {
+            demuxer->resume();
+        }
+        if (videoRender) {
+            videoRender->resume();
+        }
+    }
+    
+    LOGI(TAG, "Seek completed successfully to position %.2f seconds", targetTimeSeconds);
+    return 0;
+}
+
 // 获取当前状态
 Player::PlayerState Player::getState() const {
     return currentState;
@@ -443,11 +566,21 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
     // 可选：同时写入YUV数据到文件用于调试 (保留但可注释掉)
     // writeYUVFrame(frame);
     
-    // 更新播放位置
+    // 更新播放位置 - 基于实际的PTS时间戳
     if (frame.pts != AV_NOPTS_VALUE && demuxer) {
-        // 这里需要根据时间基转换PTS为秒
-        // 简化处理，假设每帧递增
-        currentPosition += 1.0 / 25.0; // 假设25fps
+        // 使用视频流的时间基来转换PTS为秒
+        AVRational timeBase = demuxer->getVideoTimeBase();
+        if (timeBase.num > 0 && timeBase.den > 0) {
+            // 将PTS转换为秒：PTS * timeBase = 实际时间(秒)
+            currentPosition = static_cast<double>(frame.pts) * timeBase.num / timeBase.den;
+        } else {
+            // 如果时间基无效，使用帧率估算（备用方案）
+            AVRational frameRate = demuxer->getVideoFrameRate();
+            if (frameRate.num > 0 && frameRate.den > 0) {
+                double frameDuration = static_cast<double>(frameRate.den) / frameRate.num;
+                currentPosition += frameDuration;
+            }
+        }
     }
 }
 

@@ -428,3 +428,27 @@ AVRational Demuxer::getVideoFrameRate() const {
         return {25, 1};
     }
 }
+
+// 跳转到指定时间位置
+bool Demuxer::seek(int64_t timestamp_ms) {
+    DEFAULT_LOGI("Seeking to position: %lld ms", timestamp_ms);
+    
+    if (!format_context_) {
+        DEFAULT_LOGE("Format context is null, cannot seek");
+        return false;
+    }
+    
+    // 将毫秒转换为AV_TIME_BASE单位
+    int64_t timestamp_av = timestamp_ms * AV_TIME_BASE / 1000;
+    
+    // 使用av_seek_frame进行跳转
+    // AVSEEK_FLAG_BACKWARD: 跳转到关键帧，可能比目标时间稍早
+    int ret = av_seek_frame(format_context_, -1, timestamp_av, AVSEEK_FLAG_BACKWARD);
+    if (ret < 0) {
+        DEFAULT_LOGE("Failed to seek to timestamp %lld: %s", timestamp_ms, get_error_string(ret));
+        return false;
+    }
+    
+    DEFAULT_LOGI("Successfully seeked to timestamp: %lld ms", timestamp_ms);
+    return true;
+}

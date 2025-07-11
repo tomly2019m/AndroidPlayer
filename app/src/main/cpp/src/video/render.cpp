@@ -284,6 +284,18 @@ void VideoRender::setVideoTiming(AVRational time_base, AVRational frame_rate) {
          time_base.num, time_base.den, frame_rate.num, frame_rate.den, frame_duration_ms_);
 }
 
+// 重置时间控制状态（用于seek操作）
+void VideoRender::resetTiming() {
+    LOGI(TAG, "Resetting VideoRender timing for seek operation");
+    
+    // 重置时间控制状态
+    first_pts_ = AV_NOPTS_VALUE;
+    timing_initialized_ = false;
+    last_frame_time_ = std::chrono::steady_clock::time_point{};
+    
+    LOGI(TAG, "VideoRender timing reset completed");
+}
+
 // 渲染线程主函数
 void VideoRender::renderThreadFunc() {
     LOGI(TAG, "Render thread started");

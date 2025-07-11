@@ -146,6 +146,11 @@ public:
      */
     void setVideoTiming(AVRational time_base, AVRational frame_rate);
 
+    /**
+     * 重置时间控制状态（用于seek操作）
+     */
+    void resetTiming();
+
 private:
     /**
      * 渲染线程主函数
