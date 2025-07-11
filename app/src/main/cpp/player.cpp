@@ -497,10 +497,11 @@ int Player::seek(double position) {
         }
     }
     
-    // 3. 执行文件跳转
-    LOGI(TAG, "Performing file seek to %.2f seconds", targetTimeSeconds);
+    // 3. 执行精确文件跳转
+    LOGI(TAG, "Performing accurate seek to %.2f seconds", targetTimeSeconds);
     int64_t timestamp_ms = static_cast<int64_t>(targetTimeSeconds * 1000);
     
+    // 解复用器只负责简单的seek到关键帧
     if (!demuxer || !demuxer->seek(timestamp_ms)) {
         LOGE(TAG, "Failed to seek to position %.2f seconds", targetTimeSeconds);
         
@@ -514,12 +515,26 @@ int Player::seek(double position) {
         return -1;
     }
     
-    // 4. 重置各组件状态
-    LOGI(TAG, "Resetting component states");
+    LOGI(TAG, "Demuxer seek completed to timestamp: %lld ms", timestamp_ms);
+    
+    // 4. 重置各组件状态并设置精确seek参数
+    LOGI(TAG, "Resetting component states and setting seek parameters");
     
     // 重置解码器状态
     if (videoDecoder) {
         videoDecoder->reset();
+        
+        // 设置视频流时间基（用于精确seek的PTS转换）
+        if (demuxer) {
+            AVRational timeBase = demuxer->getVideoTimeBase();
+            videoDecoder->setVideoTimeBase(timeBase);
+            LOGI(TAG, "Set decoder time_base: %d/%d", timeBase.num, timeBase.den);
+        }
+        
+        // 设置目标时间戳让解码器进行精确seek
+        // 解码器将丢弃PTS小于目标时间戳的所有帧
+        videoDecoder->setSeekTargetPts(timestamp_ms);
+        LOGI(TAG, "Set decoder seek target: %lld ms", timestamp_ms);
     }
     
     // 重置渲染器时间状态
@@ -534,12 +549,12 @@ int Player::seek(double position) {
     if (originalState == PLAYING) {
         LOGI(TAG, "Resuming playback after seek");
         
-        // 按恢复顺序：解码器 -> 解复用器 -> 渲染器
-        if (videoDecoder) {
-            videoDecoder->resume();
-        }
+        // 按恢复顺序：解复用器 -> 解码器 -> 渲染器
         if (demuxer) {
             demuxer->resume();
+        }
+        if (videoDecoder) {
+            videoDecoder->resume();
         }
         if (videoRender) {
             videoRender->resume();
@@ -592,30 +607,33 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
     // 可选：同时写入YUV数据到文件用于调试 (保留但可注释掉)
     // writeYUVFrame(frame);
     
-    // 更新播放位置 - 基于实际的PTS时间戳
-    if (frame.pts != AV_NOPTS_VALUE && demuxer) {
+    // 注意：不在这里更新播放位置！
+    // 因为这里是解码回调，它会一下子放入很多帧 而不是按时间顺序均匀的放入帧
+}
+
+// 渲染完成回调 在这里更新进度条currentPosition 这里真正代表了渲染的顺序
+void Player::onRenderComplete(int64_t pts) {
+    // 更新播放位置 - 基于实际渲染的PTS时间戳
+    if (pts != AV_NOPTS_VALUE && demuxer) {
         // 使用视频流的时间基来转换PTS为秒
         AVRational timeBase = demuxer->getVideoTimeBase();
         if (timeBase.num > 0 && timeBase.den > 0) {
             // 将PTS转换为秒：PTS * timeBase = 实际时间(秒)
-            currentPosition = static_cast<double>(frame.pts) * timeBase.num / timeBase.den;
-            // LOGI(TAG, "currentPosition: %f %f", currentPosition, duration);
+            currentPosition = static_cast<double>(pts) * timeBase.num / timeBase.den;
+            LOGD(TAG, "Position updated: %.3fs (PTS: %ld)", currentPosition, (long)pts);
         } else {
             // 如果时间基无效，使用帧率估算（备用方案）
             AVRational frameRate = demuxer->getVideoFrameRate();
             if (frameRate.num > 0 && frameRate.den > 0) {
                 double frameDuration = static_cast<double>(frameRate.den) / frameRate.num;
-                //currentPosition += frameDuration;
+                currentPosition += frameDuration;
+                LOGD(TAG, "Position estimated: %.3fs (duration: %.3fs)", currentPosition, frameDuration);
             }
         }
     }
-}
-
-// 渲染完成回调
-void Player::onRenderComplete(int64_t pts) {
+    
     // 渲染完成后的处理，可以用于同步和统计
-    // 目前简单处理，后续可以添加音视频同步逻辑
-    LOGI(TAG, "Frame rendered, PTS: %lld", pts);
+    // 后续可以添加音视频同步逻辑
 }
 
 // 从队列获取数据包

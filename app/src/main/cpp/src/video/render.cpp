@@ -293,6 +293,8 @@ void VideoRender::resetTiming() {
     timing_initialized_ = false;
     last_frame_time_ = std::chrono::steady_clock::time_point{};
     
+
+    
     LOGI(TAG, "VideoRender timing reset completed");
 }
 
@@ -408,8 +410,8 @@ void VideoRender::renderThreadFunc() {
     cleanupOpenGL();
     cleanupEGL();
     
-    LOGI(TAG, "Render thread finished, rendered frames: %lld, dropped frames: %lld",
-         rendered_frame_count_.load(), dropped_frame_count_.load());
+    LOGI(TAG, "Render thread finished, rendered frames: %ld, dropped frames: %ld",
+         (long)rendered_frame_count_.load(), (long)dropped_frame_count_.load());
 }
 
 // 初始化EGL环境
@@ -825,6 +827,8 @@ void VideoRender::setState(State new_state) {
     state_ = new_state;
     LOGI(TAG, "VideoRender state changed to: %d", static_cast<int>(new_state));
 }
+
+
 
 
 

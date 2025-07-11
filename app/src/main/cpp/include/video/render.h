@@ -151,6 +151,8 @@ public:
      */
     void resetTiming();
 
+
+
 private:
     /**
      * 渲染线程主函数
@@ -245,6 +247,8 @@ private:
      */
     bool getYUVFrameFromQueue(YUVFrame** frame);
 
+
+
 private:
     // 基本状态
     std::atomic<State> state_;                      // 当前状态
@@ -306,6 +310,8 @@ private:
     // 统计信息
     std::atomic<int64_t> rendered_frame_count_;     // 已渲染帧数
     std::atomic<int64_t> dropped_frame_count_;      // 丢弃帧数
+
+
 
     // 着色器源代码
     static const char* vertex_shader_source_;       // 顶点着色器源代码

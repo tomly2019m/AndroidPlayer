@@ -269,7 +269,10 @@ void Demuxer::demuxerThreadFunc() {
                 DEFAULT_LOGE("Error reading frame: %s", get_error_string(ret));
                 setState(State::ERROR);
             }
-            break;
+            // break;
+            // 不要退出 而是休眠等待 因为seek的时候可能已经读完了 如果退出了解复用 那么解码器和渲染器就无法继续工作了
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
         }
         
         // 处理视频包和音频包

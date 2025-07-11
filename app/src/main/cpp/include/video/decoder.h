@@ -110,6 +110,19 @@ public:
     void reset();
 
     /**
+     * 设置目标时间戳（用于精确seek）
+     * 解码器将丢弃PTS小于此时间戳的所有帧
+     * @param target_pts_ms 目标时间戳(毫秒)
+     */
+    void setSeekTargetPts(int64_t target_pts_ms);
+
+    /**
+     * 设置视频流时间基（用于精确seek）
+     * @param time_base 视频流的时间基
+     */
+    void setVideoTimeBase(AVRational time_base);
+
+    /**
      * 获取当前状态
      * @return 当前状态
      */
@@ -251,6 +264,11 @@ private:
     // 统计信息
     std::atomic<int64_t> decoded_frame_count_;      // 已解码帧数
     std::atomic<int64_t> dropped_frame_count_;      // 丢弃帧数
+
+    // 精确seek相关
+    std::atomic<bool> is_seeking_;                  // 是否正在进行精确seek
+    std::atomic<int64_t> seek_target_pts_ms_;       // 目标时间戳(毫秒)
+    AVRational time_base_;                          // 当前视频流的时间基
 };
 
 #endif //ANDROIDPLAYER_DECODER_H

@@ -90,6 +90,14 @@ public:
     bool seek(int64_t timestamp_ms);
 
     /**
+     * 精确跳转到指定时间位置
+     * 先跳转到目标时间前的关键帧，然后通过解码器丢弃不需要的帧来实现精确定位
+     * @param timestamp_ms 目标时间位置(毫秒)
+     * @return 是否成功跳转，返回实际跳转到的关键帧时间戳(毫秒)，-1表示失败
+     */
+    int64_t accurateSeek(int64_t timestamp_ms);
+
+    /**
      * 获取当前状态
      * @return 当前状态
      */

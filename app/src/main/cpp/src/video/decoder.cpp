@@ -30,7 +30,10 @@ VideoDecoder::VideoDecoder()
     , yuv_frame_callback_(nullptr)
     , packet_get_callback_(nullptr)
     , decoded_frame_count_(0)
-    , dropped_frame_count_(0) {
+    , dropped_frame_count_(0)
+    , is_seeking_(false)
+    , seek_target_pts_ms_(-1)
+    , time_base_({0, 1}) {
     LOGI(TAG, "VideoDecoder created");
 }
 
@@ -67,6 +70,15 @@ bool VideoDecoder::init(AVCodecParameters* codecpar, int target_width, int targe
         LOGE(TAG, "Failed to initialize codec context");
         setState(State::ERROR);
         return false;
+    }
+    
+    // 保存编解码器参数中的时间基信息（用于精确seek）
+    if (codec_context_ && codec_context_->time_base.num > 0 && codec_context_->time_base.den > 0) {
+        time_base_ = codec_context_->time_base;
+        LOGI(TAG, "Saved time_base from codec context: %d/%d", time_base_.num, time_base_.den);
+    } else {
+        LOGW(TAG, "Invalid time_base in codec context, using default");
+        time_base_ = {1, 25}; // 默认25fps
     }
     
     // 分配解码输出帧
@@ -511,26 +523,51 @@ bool VideoDecoder::receiveFrames() {
         received_frame = true;
         decoded_frame_count_++;
         
-        // 转换为YUV格式并输出
-        if (convertToYUV(frame_)) {
-            // 输出YUV帧给渲染器
-            if (yuv_frame_callback_) {
-                YUVFrame yuv_data;
-                yuv_data.y_data = yuv_frame_->data[0];
-                yuv_data.u_data = yuv_frame_->data[1];
-                yuv_data.v_data = yuv_frame_->data[2];
-                yuv_data.y_linesize = yuv_frame_->linesize[0];
-                yuv_data.u_linesize = yuv_frame_->linesize[1];
-                yuv_data.v_linesize = yuv_frame_->linesize[2];
-                yuv_data.width = target_width_;
-                yuv_data.height = target_height_;
-                yuv_data.pts = frame_->pts;
-                
-                yuv_frame_callback_(yuv_data);
+        // 检查是否需要丢弃帧（精确seek逻辑）
+        bool should_drop_frame = false;
+        if (is_seeking_.load() && seek_target_pts_ms_.load() >= 0) {
+            // 将帧的PTS转换为毫秒
+            int64_t frame_pts_ms = -1;
+            if (frame_->pts != AV_NOPTS_VALUE && time_base_.num > 0 && time_base_.den > 0) {
+                frame_pts_ms = av_rescale_q(frame_->pts, time_base_, {1, 1000});
+            }
+            
+            if (frame_pts_ms >= 0 && frame_pts_ms < seek_target_pts_ms_.load()) {
+                should_drop_frame = true;
+                LOGD(TAG, "Dropping frame: PTS=%lld ms < target=%lld ms", frame_pts_ms, seek_target_pts_ms_.load());
+            } else if (frame_pts_ms >= seek_target_pts_ms_.load()) {
+                // 已到达目标时间，结束seek模式
+                is_seeking_ = false;
+                seek_target_pts_ms_ = -1;
+                LOGI(TAG, "Reached target PTS, seek completed. Frame PTS: %lld ms", frame_pts_ms);
+            }
+        }
+        
+        if (!should_drop_frame) {
+            // 转换为YUV格式并输出
+            if (convertToYUV(frame_)) {
+                // 输出YUV帧给渲染器
+                if (yuv_frame_callback_) {
+                    YUVFrame yuv_data;
+                    yuv_data.y_data = yuv_frame_->data[0];
+                    yuv_data.u_data = yuv_frame_->data[1];
+                    yuv_data.v_data = yuv_frame_->data[2];
+                    yuv_data.y_linesize = yuv_frame_->linesize[0];
+                    yuv_data.u_linesize = yuv_frame_->linesize[1];
+                    yuv_data.v_linesize = yuv_frame_->linesize[2];
+                    yuv_data.width = target_width_;
+                    yuv_data.height = target_height_;
+                    yuv_data.pts = frame_->pts;
+                    
+                    yuv_frame_callback_(yuv_data);
+                }
+            } else {
+                dropped_frame_count_++;
+                LOGW(TAG, "Failed to convert frame to YUV, frame dropped");
             }
         } else {
+            // 丢弃帧（用于精确seek）
             dropped_frame_count_++;
-            LOGW(TAG, "Failed to convert frame to YUV, frame dropped");
         }
         
         // 清理帧数据
@@ -642,7 +679,36 @@ void VideoDecoder::reset() {
     decoded_frame_count_ = 0;
     dropped_frame_count_ = 0;
     
+    // 4. 重置精确seek状态
+    is_seeking_ = false;
+    seek_target_pts_ms_ = -1;
+    
     LOGI(TAG, "VideoDecoder reset completed");
+}
+
+// 设置目标时间戳（用于精确seek）
+void VideoDecoder::setSeekTargetPts(int64_t target_pts_ms) {
+    LOGI(TAG, "Setting seek target PTS: %lld ms", target_pts_ms);
+    
+    // 使用互斥锁确保线程安全
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    
+    seek_target_pts_ms_ = target_pts_ms;
+    is_seeking_ = true;
+    
+    LOGI(TAG, "Seek target PTS set, decoder will drop frames before %lld ms", target_pts_ms);
+}
+
+// 设置视频流时间基（用于精确seek）
+void VideoDecoder::setVideoTimeBase(AVRational time_base) {
+    LOGI(TAG, "Setting video stream time_base: %d/%d", time_base.num, time_base.den);
+    
+    // 使用互斥锁确保线程安全
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    
+    time_base_ = time_base;
+    
+    LOGI(TAG, "Video stream time_base set for accurate seek");
 }
 
 

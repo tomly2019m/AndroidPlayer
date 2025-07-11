@@ -2,6 +2,81 @@
 
 ### day3
 
+#### 精确seek的实现
+
+##### 核心思路
+
+传统seek只能定位到关键帧（I帧），精确seek通过**先定位关键帧，再逐帧解码并丢弃不需要的帧**来实现精确定位。
+
+```
+目标时间点 ←──── 精确seek目标  
+    ↑
+丢弃帧 ← P帧 ← P帧 ← I帧(关键帧) ← 解复用器定位点
+      (舍弃) (舍弃)   (输出)
+```
+
+##### 实现方案
+
+**1. VideoDecoder扩展**
+
+添加精确seek状态变量和方法，当seek时 解码器会丢弃所有target_pts_ms前的帧：
+
+```cpp
+std::atomic<bool> is_seeking_;              // 是否正在精确seek
+std::atomic<int64_t> seek_target_pts_ms_;   // 目标时间戳(毫秒)
+AVRational time_base_;                      // 视频流时间基
+
+void setSeekTargetPts(int64_t target_pts_ms);    // 设置目标时间戳
+void setVideoTimeBase(AVRational time_base);     // 设置时间基
+```
+
+**2. 智能丢帧逻辑**
+
+解码器在`receiveFrames()`中检查每帧PTS：
+
+```cpp
+if (is_seeking_.load() && seek_target_pts_ms_.load() >= 0) {
+    int64_t frame_pts_ms = av_rescale_q(frame_->pts, time_base_, {1, 1000});
+    
+    if (frame_pts_ms >= seek_target_pts_ms_.load()) {
+        is_seeking_ = false;  // 到达目标，结束seek模式
+        // 输出这一帧
+    } else {
+        // 丢弃这一帧
+        dropped_frame_count_++;
+        continue;
+    }
+}
+```
+
+**3. Player协调流程**
+
+```cpp
+int Player::seek(double position) {
+    // 暂停组件，清空队列
+    pauseAllComponents();
+    clearQueues();
+    
+    // 解复用器seek到关键帧
+    int64_t timestamp_ms = position * duration * 1000;
+    demuxer->seek(timestamp_ms);
+    
+    // 设置解码器精确seek参数
+    videoDecoder->reset();
+    videoDecoder->setVideoTimeBase(demuxer->getVideoTimeBase());
+    videoDecoder->setSeekTargetPts(timestamp_ms);
+    
+    // 恢复播放
+    resumeAllComponents();
+}
+```
+
+##### 技术要点
+
+- **时间基转换**：使用`av_rescale_q()`进行高精度时间基转换
+- **状态管理**：seek开始时设置标志，到达目标时自动清除
+- **性能优化**：最小化丢帧数量，快速退出seek模式
+
 ### day2
 
 #### 整体流程
