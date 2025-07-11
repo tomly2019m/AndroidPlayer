@@ -148,30 +148,20 @@ void VideoDecoder::stop() {
         LOGW(TAG, "VideoDecoder already stopped");
         return;
     }
-    
-    // 设置停止标志
+
+    // 通知线程停止
     should_stop_ = true;
-    
-    // 唤醒可能在等待的线程 通知线程停止
-    pause_cv_.notify_all();
-    
-    // 等待线程结束，添加超时机制
+
+    // 唤醒可能正在等待的暂停状态
+    if (should_pause_) {
+        should_pause_ = false;
+        pause_cv_.notify_all();
+    }
+
+    // 等待线程结束
     if (decoder_thread_ && decoder_thread_->joinable()) {
-        LOGI(TAG, "Waiting for decoder thread to finish...");
-        
-        // 使用detach + 标志检查的方式避免无限等待
-        std::thread::id thread_id = decoder_thread_->get_id();
-        decoder_thread_->detach();
+        decoder_thread_->join();
         decoder_thread_.reset();
-        
-        // 等待最多3秒让线程自然结束
-        auto start_time = std::chrono::steady_clock::now();
-        while (std::chrono::steady_clock::now() - start_time < std::chrono::seconds(3)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            // 这里可以添加额外的检查逻辑确认线程是否已结束
-        }
-        
-        LOGI(TAG, "Decoder thread stop operation completed");
     }
     
     // 设置状态为已停止

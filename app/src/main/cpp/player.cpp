@@ -215,10 +215,10 @@ int Player::initializePlayer() {
     }
     
     // 5. 初始化YUV输出文件 (保留但不使用)
-    if (!initYUVFile()) {
-        LOGE(TAG, "Failed to initialize YUV output file");
-        return -1;
-    }
+//    if (!initYUVFile()) {
+//        LOGE(TAG, "Failed to initialize YUV output file");
+//        return -1;
+//    }
     
     LOGI(TAG, "Player initialized successfully");
     LOGI(TAG, "Video info: %dx%d, Codec: %s", 
@@ -367,7 +367,7 @@ int Player::stop() {
     }
     
     // 短暂等待确保所有线程都进入暂停状态
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     
     // 第二阶段：在线程暂停状态下安全清空队列
     LOGI(TAG, "Phase 2: Clearing queues while threads are paused");
@@ -413,10 +413,10 @@ int Player::stop() {
     }
     
     // 关闭YUV文件
-    if (yuvFile.is_open()) {
-        yuvFile.close();
-        LOGI(TAG, "YUV file closed: %s", yuvFilePath.c_str());
-    }
+//    if (yuvFile.is_open()) {
+//        yuvFile.close();
+//        LOGI(TAG, "YUV file closed: %s", yuvFilePath.c_str());
+//    }
     
     setState(STOPPED);
     currentPosition = 0.0;
