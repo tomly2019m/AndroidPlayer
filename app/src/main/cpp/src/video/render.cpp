@@ -54,6 +54,11 @@ VideoRender::VideoRender()
     , video_width_(0)
     , video_height_(0)
     , size_changed_(false)
+    , video_time_base_({0, 1})
+    , video_frame_rate_({25, 1})
+    , frame_duration_ms_(40.0)
+    , first_pts_(AV_NOPTS_VALUE)
+    , timing_initialized_(false)
     , render_thread_(nullptr)
     , native_window_(nullptr)
     , surface_ref_(nullptr)
@@ -244,14 +249,39 @@ int64_t VideoRender::getDroppedFrameCount() const {
     return dropped_frame_count_;
 }
 
-// 设置视频尺寸
+// 设置视频尺寸（支持动态调整）
 void VideoRender::setVideoSize(int width, int height) {
-    if (width != video_width_ || height != video_height_) {
-        video_width_ = width;
-        video_height_ = height;
-        size_changed_ = true;
-        LOGI(TAG, "Video size changed to: %dx%d", width, height);
+    if (width <= 0 || height <= 0) {
+        LOGW(TAG, "Invalid video size: %dx%d", width, height);
+        return;
     }
+    
+    video_width_ = width;
+    video_height_ = height;
+    size_changed_ = true;
+    
+    LOGI(TAG, "Video size changed to: %dx%d", width, height);
+}
+
+// 设置视频时间基和帧率信息
+void VideoRender::setVideoTiming(AVRational time_base, AVRational frame_rate) {
+    video_time_base_ = time_base;
+    video_frame_rate_ = frame_rate;
+    
+    // 计算每帧时长（毫秒）
+    if (frame_rate.num > 0 && frame_rate.den > 0) {
+        frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
+    } else {
+        // 默认25fps
+        frame_duration_ms_ = 40.0;
+    }
+    
+    // 重置时间控制状态
+    first_pts_ = AV_NOPTS_VALUE;
+    timing_initialized_ = false;
+    
+    LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d, frame_duration: %.2fms", 
+         time_base.num, time_base.den, frame_rate.num, frame_rate.den, frame_duration_ms_);
 }
 
 // 渲染线程主函数
@@ -330,6 +360,29 @@ void VideoRender::renderThreadFunc() {
             }
         } else {
             dropped_frame_count_++;
+        }
+        
+        // 时间控制：确保按正确的帧率播放
+        if (!timing_initialized_) {
+            // 初始化时间控制
+            first_pts_ = frame->pts;
+            last_frame_time_ = std::chrono::steady_clock::now();
+            timing_initialized_ = true;
+        } else {
+            // 计算当前帧应该的显示时间
+            auto current_time = std::chrono::steady_clock::now();
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                current_time - last_frame_time_).count();
+            
+            // 如果渲染太快，需要等待
+            if (elapsed_ms < frame_duration_ms_) {
+                int sleep_time = static_cast<int>(frame_duration_ms_ - elapsed_ms);
+                if (sleep_time > 0 && sleep_time < 1000) { // 防止异常的等待时间
+                    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_time));
+                }
+            }
+            
+            last_frame_time_ = std::chrono::steady_clock::now();
         }
         
         // 渲染完成后释放YUV帧内存

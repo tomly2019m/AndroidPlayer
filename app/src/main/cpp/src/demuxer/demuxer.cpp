@@ -400,3 +400,31 @@ void Demuxer::setState(State new_state) {
         DEFAULT_LOGD("Demuxer state changed: %d -> %d", static_cast<int>(old_state), static_cast<int>(new_state));
     }
 }
+
+// 获取视频流时间基
+AVRational Demuxer::getVideoTimeBase() const {
+    if (format_context_ == nullptr || video_stream_index_ == -1) {
+        return {0, 1};
+    }
+    return format_context_->streams[video_stream_index_]->time_base;
+}
+
+// 获取视频流帧率
+AVRational Demuxer::getVideoFrameRate() const {
+    if (format_context_ == nullptr || video_stream_index_ == -1) {
+        return {0, 1};
+    }
+    
+    AVStream* video_stream = format_context_->streams[video_stream_index_];
+    
+    // 优先使用 avg_frame_rate，如果不可用则使用 r_frame_rate
+    if (video_stream->avg_frame_rate.num > 0 && video_stream->avg_frame_rate.den > 0) {
+        return video_stream->avg_frame_rate;
+    } else if (video_stream->r_frame_rate.num > 0 && video_stream->r_frame_rate.den > 0) {
+        return video_stream->r_frame_rate;
+    } else {
+        // 如果都不可用，尝试从编解码器上下文推断（常见的25fps）
+        DEFAULT_LOGW("No frame rate information available, using default 25fps");
+        return {25, 1};
+    }
+}

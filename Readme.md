@@ -148,7 +148,83 @@ videoRender->start();
 
 **解决方案**
 
+增加帧率控制逻辑
 
+```
+Demuxer → 读取视频流信息 → 提取帧率(如25fps = 40ms/帧)
+          ↓
+Player → 初始化VideoRender → 设置时间参数
+          ↓  
+VideoRender → 渲染帧 → 检查时间间隔 → 必要时Sleep等待 → 下一帧
+```
+
+具体做法：
+
+先在解复用器中增加时间基和帧率的获取方法
+
+```cpp
+// 新增方法
+AVRational getVideoTimeBase() const;     // 获取时间基
+AVRational getVideoFrameRate() const;    // 获取帧率
+```
+
+帧率都能理解，**时间基**是什么？
+
+**时间基**也是一个分数，即$\frac {1}{N}$ 在FFmpeg的语境中，表示一个时间单位，比如ffmpeg中pts是$9000$,时间基是$\frac {1} {90000}$ 那么PTS $9000$所代表的时间节点是
+$$
+9000 \times \frac {1} {90000} = 0.1s
+$$
+这些信息可通过`Avstream`获得，此外，帧率也可用通过计算得到具体的计算方式是：
+$$
+\text{FPS}=\frac {1} {后一帧的时间戳-前一帧的时间戳}
+$$
+在`VideoRender`中，增加新的时间控制相关成员：
+
+```cpp
+// 新增时间控制成员
+AVRational video_time_base_;                    // 视频流时间基
+AVRational video_frame_rate_;                   // 视频帧率  
+double frame_duration_ms_;                      // 每帧时长(毫秒)
+std::chrono::steady_clock::time_point last_frame_time_; // 上帧时间
+```
+
+在`player`中，核心的控制逻辑如下：
+
+```cpp
+// 计算帧时长：1000ms * 分母 / 分子
+frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
+
+// 渲染节奏控制
+auto elapsed_ms = current_time - last_frame_time_;
+if (elapsed_ms < frame_duration_ms_) {
+    int sleep_time = frame_duration_ms_ - elapsed_ms;
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_time));
+}
+```
+
+**暂停时视频不是立即暂停**
+
+当使用暂停按钮时，视频仍会前进几帧，而不是立即暂停
+
+**解决方案**
+
+这个问题应该是在于控制逻辑，在暂停时，控制逻辑是
+
+```
+暂停解复用 -> 暂停解码器 -> 暂停渲染器
+```
+
+问题在于先暂停解复用 但是解码和渲染器仍在工作，因此仍会额外显示几帧的画面
+
+因此需要修改控制逻辑**先暂停渲染器** 再暂停解复用器和解码器
+
+```
+暂停渲染器 -> 暂停解复用器 -> 暂停解码器 
+```
+
+为什么要**最后暂停解码器**？
+
+因为需要掐断数据的来源，否则会导致数据不断在buffer中累加
 
 #### 解复用器音频扩展设计与实现
 

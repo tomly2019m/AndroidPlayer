@@ -73,6 +73,15 @@ int Player::setSurface(JNIEnv* env, jobject surface) {
         }
         LOGI(TAG, "Video render initialized after surface set");
         
+        // 设置时间基和帧率信息
+        if (demuxer) {
+            AVRational timeBase = demuxer->getVideoTimeBase();
+            AVRational frameRate = demuxer->getVideoFrameRate();
+            videoRender->setVideoTiming(timeBase, frameRate);
+            LOGI(TAG, "Video timing set after surface - time_base: %d/%d, frame_rate: %d/%d", 
+                 timeBase.num, timeBase.den, frameRate.num, frameRate.den);
+        }
+        
         // 设置回调
         videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
             return this->getYUVFrameFromQueue(frame);
@@ -181,6 +190,13 @@ int Player::initializePlayer() {
             }
             LOGI(TAG, "Video render initialized successfully");
             
+            // 设置时间基和帧率信息
+            AVRational timeBase = demuxer->getVideoTimeBase();
+            AVRational frameRate = demuxer->getVideoFrameRate();
+            videoRender->setVideoTiming(timeBase, frameRate);
+            LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d", 
+                 timeBase.num, timeBase.den, frameRate.num, frameRate.den);
+            
             // 设置YUV帧获取回调 从YUV队列中获取帧进行渲染
             videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
                 return this->getYUVFrameFromQueue(frame);
@@ -222,14 +238,27 @@ int Player::play() {
     }
     
     if (currentState == PAUSED) {
-        // 从暂停状态恢复播放
-        demuxer->resume();
-        videoDecoder->resume();
+        // 从暂停状态恢复播放 - 按相反顺序恢复：先解码器，然后解复用器，最后渲染器
+        // 1. 先恢复解码器 - 开始处理队列中的数据包
+        if (videoDecoder) {
+            videoDecoder->resume();
+            LOGI(TAG, "VideoDecoder resumed");
+        }
+        
+        // 2. 然后恢复解复用器 - 开始读取新的数据包
+        if (demuxer) {
+            demuxer->resume();
+            LOGI(TAG, "Demuxer resumed");
+        }
+        
+        // 3. 最后恢复渲染器 - 开始屏幕显示更新
         if (videoRender) {
             videoRender->resume();
+            LOGI(TAG, "VideoRender resumed");
         }
+        
         setState(PLAYING);
-        LOGI(TAG, "Resume playing from paused state");
+        LOGI(TAG, "Resume playing in correct order");
         return 0;
     }
     
@@ -242,29 +271,35 @@ int Player::play() {
         }
     }
     
-    // 启动解复用线程
+    // 按正确顺序启动：先解复用器，然后解码器，最后渲染器
+    // 1. 先启动解复用器 - 开始读取数据包填充队列
     if (!demuxer->start()) {
         LOGE(TAG, "Failed to start demuxer");
         setState(ERROR);
         return -1;
     }
-    
-    // 启动解码线程  
+    LOGI(TAG, "Demuxer started");
+
+    // 2. 然后启动解码器 - 开始从队列消费数据包并解码
     if (!videoDecoder->start()) {
         LOGE(TAG, "Failed to start video decoder");
         setState(ERROR);
         return -1;
     }
-    
-    // 启动渲染线程
+    LOGI(TAG, "VideoDecoder started");
+
+    // 3. 最后启动渲染器 - 开始从YUV队列获取帧并渲染到屏幕
     if (videoRender && !videoRender->start()) {
         LOGE(TAG, "Failed to start video render");
         setState(ERROR);
         return -1;
     }
+    if (videoRender) {
+        LOGI(TAG, "VideoRender started");
+    }
     
     setState(PLAYING);
-    LOGI(TAG, "Start playing - Demuxer, VideoDecoder and VideoRender threads started");
+    LOGI(TAG, "All components started successfully - Player is now PLAYING");
     
     return 0;
 }
@@ -278,19 +313,27 @@ int Player::pause() {
         return -1;
     }
     
-    // 暂停解复用、解码和渲染
-    if (demuxer) {
-        demuxer->pause();
-    }
-    if (videoDecoder) {
-        videoDecoder->pause();
-    }
+    // 按正确顺序暂停：先渲染器，然后解复用器，最后解码器
+    // 1. 先暂停渲染器 - 立即停止屏幕显示更新
     if (videoRender) {
         videoRender->pause();
+        LOGI(TAG, "VideoRender paused");
+    }
+    
+    // 2. 然后暂停解复用器 - 停止读取新的数据包
+    if (demuxer) {
+        demuxer->pause();
+        LOGI(TAG, "Demuxer paused");
+    }
+    
+    // 3. 最后暂停解码器 - 停止处理队列中的数据包
+    if (videoDecoder) {
+        videoDecoder->pause();
+        LOGI(TAG, "VideoDecoder paused");
     }
     
     setState(PAUSED);
-    LOGI(TAG, "Player paused");
+    LOGI(TAG, "Player paused in correct order");
     
     return 0;
 }
@@ -304,15 +347,23 @@ int Player::stop() {
         return 0;
     }
     
-    // 停止渲染器、解码器和解复用器
+    // 按正确顺序停止：先渲染器，然后解码器，最后解复用器
+    // 1. 先停止渲染器 - 停止屏幕显示
     if (videoRender) {
         videoRender->stop();
+        LOGI(TAG, "VideoRender stopped");
     }
+    
+    // 2. 然后停止解码器 - 停止处理数据包
     if (videoDecoder) {
         videoDecoder->stop();
+        LOGI(TAG, "VideoDecoder stopped");
     }
+    
+    // 3. 最后停止解复用器 - 停止读取文件
     if (demuxer) {
         demuxer->stop();
+        LOGI(TAG, "Demuxer stopped");
     }
     
     // 清空数据包队列

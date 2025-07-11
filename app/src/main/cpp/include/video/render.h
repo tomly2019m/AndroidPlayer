@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <EGL/egl.h>
@@ -138,6 +139,13 @@ public:
      */
     void setVideoSize(int width, int height);
 
+    /**
+     * 设置视频时间基和帧率信息
+     * @param time_base 视频流时间基
+     * @param frame_rate 视频帧率
+     */
+    void setVideoTiming(AVRational time_base, AVRational frame_rate);
+
 private:
     /**
      * 渲染线程主函数
@@ -242,6 +250,14 @@ private:
     int video_width_;                               // 视频宽度
     int video_height_;                              // 视频高度
     std::atomic<bool> size_changed_;                // 尺寸变化标志
+
+    // 时间控制
+    AVRational video_time_base_;                    // 视频流时间基
+    AVRational video_frame_rate_;                   // 视频帧率
+    double frame_duration_ms_;                      // 每帧时长(毫秒)
+    std::chrono::steady_clock::time_point last_frame_time_; // 上一帧渲染时间
+    int64_t first_pts_;                             // 第一帧PTS
+    bool timing_initialized_;                       // 时间控制是否已初始化
 
     // 线程控制
     std::unique_ptr<std::thread> render_thread_;    // 渲染线程
