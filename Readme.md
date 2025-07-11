@@ -517,7 +517,7 @@ player stop时，先**暂停**，**清空所有缓冲队列**，然后在stop线
 
 
 
-**<font size=30 color=red>以下内容不在day2的要求范围内</font>**
+# 以下内容不在day2的要求范围内
 
 ---
 
