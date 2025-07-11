@@ -1,0 +1,8 @@
+//
+// Created by Administrator on 7/11/2025.
+//
+
+#ifndef ANDROIDPLAYER_VIDEO_RENDER_H
+#define ANDROIDPLAYER_VIDEO_RENDER_H
+
+#endif //ANDROIDPLAYER_VIDEO_RENDER_H

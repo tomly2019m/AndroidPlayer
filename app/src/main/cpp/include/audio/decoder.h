@@ -234,7 +234,7 @@ private:
     int target_sample_rate_;                   // 目标采样率
     int target_channels_;                      // 目标声道数
     AVSampleFormat target_sample_format_;      // 目标采样格式
-    AVChannelLayout target_ch_layout_;         // 目标声道布局
+    uint64_t target_channel_layout_;           // 目标声道布局（兼容旧版本FFmpeg）
 
     // 线程控制
     std::unique_ptr<std::thread> decoder_thread_;   // 解码线程

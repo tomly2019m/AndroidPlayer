@@ -2,6 +2,14 @@
 
 ### day2
 
+#### 整体流程
+
+![image-20250711083226524](Readme.assets/image-20250711083226524.png)
+
+
+
+
+
 #### 解复用器音频扩展设计与实现
 
 ##### 核心架构和流程
@@ -332,6 +340,24 @@ audioDecoder->start();
 | 转换目标 | 统一视频格式 | 统一音频格式 |
 
 通过对称的设计，音频解码器与视频解码器具有一致的接口和生命周期管理，方便管理和调用。
+
+#### 遇到的问题
+
+```sh
+C:\Users\Administrator\AppData\Local\Android\Sdk\ndk\25.1.8937393\toolchains\llvm\prebuilt\windows-x86_64\bin\clang++.exe --target=x86_64-none-linux-android26 --sysroot=C:/Users/Administrator/AppData/Local/Android/Sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/windows-x86_64/sysroot -Dandroidplayer_EXPORTS -IC:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -fno-limit-debug-info  -fPIC -MD -MT CMakeFiles/androidplayer.dir/src/demuxer/demuxer.cpp.o -MF CMakeFiles\androidplayer.dir\src\demuxer\demuxer.cpp.o.d -o CMakeFiles/androidplayer.dir/src/demuxer/demuxer.cpp.o -c C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/src/demuxer/demuxer.cpp
+
+C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/src/demuxer/demuxer.cpp:384:64: error: no member named 'ch_layout' in 'AVCodecParameters'
+    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
+                                       ~~~~~~~~~~~~~~~~~~~~~~  ^
+C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/include/log.h:17:78: note: expanded from macro 'DEFAULT_LOGI'
+#define DEFAULT_LOGI(...) __android_log_print(ANDROID_LOG_INFO, DEFAULT_TAG, __VA_ARGS__)
+```
+
+查了一下发现是FFmpeg版本问题，在较老的FFmpeg版本中，音频声道信息通过`channels`字段访问，而不是`ch_layout.nb_channels`。
+
+解决方案：
+
+将所有的`ch_layout.nb_channels`调用替换成`channels`。
 
 ### day1
 

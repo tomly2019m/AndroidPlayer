@@ -381,7 +381,7 @@ bool Demuxer::findAudioStream() {
     AVStream* audio_stream = format_context_->streams[audio_stream_index_];
     DEFAULT_LOGI("Found audio stream at index %d", audio_stream_index_);
     DEFAULT_LOGI("Audio codec: %s", avcodec_get_name(audio_stream->codecpar->codec_id));
-    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
+    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->channels);
     DEFAULT_LOGI("Audio sample rate: %d", audio_stream->codecpar->sample_rate);
     
     return true;

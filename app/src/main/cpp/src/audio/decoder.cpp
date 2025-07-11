@@ -39,8 +39,8 @@ AudioDecoder::AudioDecoder()
     , decoded_frame_count_(0)
     , dropped_frame_count_(0) {
     
-    // 初始化目标声道布局
-    av_channel_layout_default(&target_ch_layout_, 0);
+    // 初始化目标声道布局（兼容旧版本FFmpeg）
+    target_channel_layout_ = 0;
     
     DEFAULT_LOGI("AudioDecoder created");
 }
@@ -72,11 +72,11 @@ bool AudioDecoder::init(AVCodecParameters* codecpar, int target_sample_rate,
     
     // 设置目标音频参数
     target_sample_rate_ = target_sample_rate > 0 ? target_sample_rate : codecpar->sample_rate;
-    target_channels_ = target_channels > 0 ? target_channels : codecpar->ch_layout.nb_channels;
+    target_channels_ = target_channels > 0 ? target_channels : codecpar->channels;
     target_sample_format_ = target_sample_format;
     
-    // 设置目标声道布局
-    av_channel_layout_default(&target_ch_layout_, target_channels_);
+    // 设置目标声道布局（兼容旧版本FFmpeg）
+    target_channel_layout_ = av_get_default_channel_layout(target_channels_);
 
     // 初始化解码器上下文
     if (!initCodecContext(codecpar)) {
@@ -118,7 +118,7 @@ bool AudioDecoder::init(AVCodecParameters* codecpar, int target_sample_rate,
     setState(State::IDLE);
     DEFAULT_LOGI("AudioDecoder initialized successfully");
     DEFAULT_LOGI("Codec: %s, Original: %dHz %dch, Target: %dHz %dch, Sample Format: %s", 
-         codec_->name, codec_context_->sample_rate, codec_context_->ch_layout.nb_channels,
+         codec_->name, codec_context_->sample_rate, codec_context_->channels,
          target_sample_rate_, target_channels_, av_get_sample_fmt_name(target_sample_format_));
     
     return true;
@@ -258,7 +258,7 @@ int AudioDecoder::getSampleRate() const {
 }
 
 int AudioDecoder::getChannels() const {
-    return codec_context_ ? codec_context_->ch_layout.nb_channels : 0;
+    return codec_context_ ? codec_context_->channels : 0;
 }
 
 int AudioDecoder::getTargetSampleRate() const {
@@ -377,18 +377,19 @@ bool AudioDecoder::initCodecContext(AVCodecParameters* codecpar) {
 
 // 初始化音频重采样上下文
 bool AudioDecoder::initSwrContext() {
-    // 分配重采样上下文
-    int ret = swr_alloc_set_opts2(&swr_context_,
-                                 &target_ch_layout_, target_sample_format_, target_sample_rate_,
-                                 &codec_context_->ch_layout, codec_context_->sample_fmt, codec_context_->sample_rate,
-                                 0, nullptr);
-    if (ret < 0) {
-        DEFAULT_LOGE("Failed to allocate swr context: %s", get_error_string(ret));
+    // 分配重采样上下文（兼容旧版本FFmpeg）
+    swr_context_ = swr_alloc_set_opts(nullptr,
+                                     target_channel_layout_, target_sample_format_, target_sample_rate_,
+                                     av_get_default_channel_layout(codec_context_->channels), 
+                                     codec_context_->sample_fmt, codec_context_->sample_rate,
+                                     0, nullptr);
+    if (!swr_context_) {
+        DEFAULT_LOGE("Failed to allocate swr context");
         return false;
     }
     
     // 初始化重采样上下文
-    ret = swr_init(swr_context_);
+    int ret = swr_init(swr_context_);
     if (ret < 0) {
         DEFAULT_LOGE("Failed to initialize swr context: %s", get_error_string(ret));
         swr_free(&swr_context_);
@@ -396,7 +397,7 @@ bool AudioDecoder::initSwrContext() {
     }
     
     DEFAULT_LOGI("Audio resampler initialized: %dHz %dch -> %dHz %dch",
-                codec_context_->sample_rate, codec_context_->ch_layout.nb_channels,
+                codec_context_->sample_rate, codec_context_->channels,
                 target_sample_rate_, target_channels_);
     return true;
 }
@@ -543,7 +544,8 @@ void AudioDecoder::cleanup() {
         avcodec_free_context(&codec_context_);
     }
     
-    av_channel_layout_uninit(&target_ch_layout_);
+    // 清理目标声道布局（兼容旧版本FFmpeg）
+    target_channel_layout_ = 0;
     
     DEFAULT_LOGD("AudioDecoder cleanup completed");
 }
