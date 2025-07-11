@@ -511,7 +511,15 @@ mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
 
 player stop时，先**暂停**，**清空所有缓冲队列**，然后在stop线程时，引入超时，当超过指定时间之后，直接结束线程。
 
+#### 演示视频
 
+<video src="Readme.assets/QQ2025711-164122-HD.mp4"></video>
+
+功能说明：
+
+1. 正常播放视频，无花屏，速度正常，经统计，原视频47s 演示视频中播放时间也是47s
+2. 暂停功能 立即暂停 无延迟 
+3. 进度条拖动并跳转 点击跳转
 
 ---
 
