@@ -291,9 +291,8 @@ void AudioDecoder::decoderThreadFunc() {
     DEFAULT_LOGI("AudioDecoder thread started");
     
     AVPacket* packet = nullptr;
-    bool should_continue = true;
     
-    while (!should_stop_ && should_continue) {
+    while (!should_stop_) {
         // 处理暂停状态
         if (should_pause_) {
             std::unique_lock<std::mutex> lock(state_mutex_);
@@ -377,6 +376,9 @@ bool AudioDecoder::initCodecContext(AVCodecParameters* codecpar) {
 
 // 初始化音频重采样上下文
 bool AudioDecoder::initSwrContext() {
+    // 总是使用重采样器，确保格式统一和数据安全
+    // 这可以避免各种音频格式兼容性问题
+    
     // 分配重采样上下文（兼容旧版本FFmpeg）
     swr_context_ = swr_alloc_set_opts(nullptr,
                                      target_channel_layout_, target_sample_format_, target_sample_rate_,
@@ -477,10 +479,20 @@ bool AudioDecoder::receiveFrames() {
 
 // 转换帧格式为目标PCM格式
 bool AudioDecoder::convertToPCM(AVFrame* src_frame) {
-    // 计算输出采样数
-    int out_samples = av_rescale_rnd(
-        swr_get_delay(swr_context_, src_frame->sample_rate) + src_frame->nb_samples,
-        target_sample_rate_, src_frame->sample_rate, AV_ROUND_UP);
+    if (!swr_context_) {
+        DEFAULT_LOGE("Resampler context is null");
+        return false;
+    }
+    
+    // 精确计算输出采样数，考虑重采样器的内部延迟
+    int64_t delay = swr_get_delay(swr_context_, src_frame->sample_rate);
+    int64_t in_samples = src_frame->nb_samples;
+    
+    // 使用更精确的重采样计算
+    int out_samples = av_rescale_rnd(delay + in_samples, 
+                                    target_sample_rate_, 
+                                    src_frame->sample_rate, 
+                                    AV_ROUND_ZERO);
     
     if (out_samples > max_samples_per_channel_) {
         DEFAULT_LOGW("Output samples (%d) exceeds buffer capacity (%d)", 
@@ -501,6 +513,9 @@ bool AudioDecoder::convertToPCM(AVFrame* src_frame) {
         int data_size = av_samples_get_buffer_size(nullptr, target_channels_, 
                                                   converted_samples, target_sample_format_, 1);
         
+        // 简化PTS处理，直接使用原始PTS
+        int64_t adjusted_pts = src_frame->pts;
+        
         // 创建PCM帧结构
         PCMFrame pcm_frame;
         pcm_frame.data = pcm_buffer_;
@@ -509,15 +524,15 @@ bool AudioDecoder::convertToPCM(AVFrame* src_frame) {
         pcm_frame.channels = target_channels_;
         pcm_frame.samples_per_channel = converted_samples;
         pcm_frame.sample_format = target_sample_format_;
-        pcm_frame.pts = src_frame->pts;
+        pcm_frame.pts = adjusted_pts;  // 使用调整后的PTS
         
         // 调用回调函数输出PCM帧
         if (pcm_frame_callback_) {
             pcm_frame_callback_(pcm_frame);
         }
         
-        DEFAULT_LOGD("Converted audio frame: %d samples, %d bytes, pts=%lld",
-                    converted_samples, data_size, src_frame->pts);
+        DEFAULT_LOGD("Converted audio frame: %d->%d samples, %d bytes, pts=%lld",
+                    src_frame->nb_samples, converted_samples, data_size, adjusted_pts);
     }
     
     return true;

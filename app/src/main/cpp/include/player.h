@@ -56,6 +56,13 @@ public:
     // 音频控制
     void setVolume(float volume);   // 设置音量 (0.0-1.0)
     float getVolume() const;        // 获取当前音量
+    void setAudioDelayCompensation(double delay_seconds); // 设置音频延迟补偿
+    double getAudioDelayCompensation() const;            // 获取音频延迟补偿
+    
+    // 音频采样率设置和查询
+    void setAudioSampleRate(int sample_rate);           // 设置音频采样率
+    int getAudioSampleRate() const;                     // 获取当前音频采样率
+    int getOriginalAudioSampleRate() const;             // 获取原始音频采样率
 
 private:
     PlayerState currentState;    // 当前播放器状态
@@ -73,8 +80,14 @@ private:
     std::atomic<double> audio_clock_;         // 音频时钟（秒）
     AVRational video_time_base_;              // 视频时间基
     AVRational audio_time_base_;              // 音频时间基
+    AVRational video_frame_rate_;             // 视频帧率
     std::chrono::steady_clock::time_point start_time_; // 播放开始时间
     bool sync_initialized_;                   // 同步是否已初始化
+    double audio_delay_compensation_;         // 音频延迟补偿（秒）
+    std::atomic<double> audio_playback_position_;  // 音频播放位置（秒）
+    int preferred_audio_sample_rate_;         // 用户设置的首选音频采样率（0表示使用原始采样率）
+    int original_audio_sample_rate_;          // 原始音频采样率
+    int current_audio_sample_rate_;           // 当前实际使用的音频采样率
     
     // 核心组件 - 视频
     std::unique_ptr<Demuxer> demuxer;                    // 解复用器
@@ -139,10 +152,14 @@ private:
     void initializeSync();                       // 初始化同步
     void resetSync();                           // 重置同步状态
     double ptsToSeconds(int64_t pts, AVRational time_base); // PTS转换为秒
+    double getVideoFrameDuration();             // 获取视频帧间隔（秒）
     void updateMasterClock();                   // 更新主时钟
     void updateVideoClock(int64_t pts);         // 更新视频时钟
     void updateAudioClock(int64_t pts);         // 更新音频时钟
+    void updateAudioClockFromPlayback(double playback_position); // 基于播放位置更新音频时钟
     double getClockDiff();                      // 获取音视频时间差
     bool shouldDropVideoFrame(int64_t video_pts); // 是否应该丢弃视频帧
-    void syncAudioToVideo();                    // 音频同步到视频
+    void syncVideoToAudio();                    // 视频同步到音频（音频为主时钟）
+    double getVideoFrameTargetTime(int64_t pts); // 获取视频帧的目标显示时间
+    bool shouldRenderVideoFrameNow(int64_t pts); // 检查是否应该立即渲染视频帧
 };

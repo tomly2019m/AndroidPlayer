@@ -18,10 +18,14 @@ Player::Player() : currentState(IDLE), nativeSurface(nullptr),
                    javaVM(nullptr), duration(0.0), currentPosition(0.0),
                    volume_(1.0f), yuvFilePath("/sdcard/test-tlp.yuv"),
                    master_clock_(0.0), video_clock_(0.0), audio_clock_(0.0),
-                   sync_initialized_(false) {
+                   sync_initialized_(false), audio_delay_compensation_(0.0), 
+                   audio_playback_position_(0.0), preferred_audio_sample_rate_(0),
+                   original_audio_sample_rate_(0), current_audio_sample_rate_(0) {
     // 初始化时间基
     video_time_base_ = {0, 0};
     audio_time_base_ = {0, 0};
+    video_frame_rate_ = {25, 1}; // 默认25fps
+    start_time_ = std::chrono::steady_clock::now();
     LOGI(TAG, "Player created");
 }
 
@@ -136,7 +140,7 @@ int Player::initializePlayer() {
     LOGI(TAG, "YUV frame queue created");
     
     // 创建音频环形缓冲区 (1MB容量，足够存储约5秒44.1KHz立体声16位音频)
-    audioCircularBuffer = std::make_unique<CircularBuffer>(1024 * 1024);
+    audioCircularBuffer = std::make_unique<CircularBuffer>(10 * 1024 * 1024);
     if (!audioCircularBuffer) {
         LOGE(TAG, "Failed to create audio circular buffer");
         return -1;
@@ -180,9 +184,13 @@ int Player::initializePlayer() {
     // 获取时间基信息用于音视频同步
     video_time_base_ = demuxer->getVideoTimeBase();
     audio_time_base_ = demuxer->getAudioTimeBase();
+    video_frame_rate_ = demuxer->getVideoFrameRate();
     LOGI(TAG, "Time bases - Video: %d/%d, Audio: %d/%d", 
          video_time_base_.num, video_time_base_.den,
          audio_time_base_.num, audio_time_base_.den);
+    LOGI(TAG, "Video frame rate: %d/%d (%.2f fps)", 
+         video_frame_rate_.num, video_frame_rate_.den,
+         (double)video_frame_rate_.num / video_frame_rate_.den);
     
     // 3. 创建并初始化视频解码器 创建一个视频解码器 用于解码视频包
     videoDecoder = std::make_unique<VideoDecoder>();
@@ -216,8 +224,37 @@ int Player::initializePlayer() {
             return -1;
         }
         
-        // 初始化音频解码器（目标格式：44100Hz, 2声道, S16）
-        if (!audioDecoder->init(audioCodecpar, 44100, 2, AV_SAMPLE_FMT_S16)) {
+        // 初始化音频解码器（使用原始音频参数，但强制转换为S16格式）
+        int original_sample_rate = audioCodecpar->sample_rate;
+        int original_channels = audioCodecpar->channels;
+        
+        // 保存原始采样率
+        original_audio_sample_rate_ = original_sample_rate;
+        
+        // 确定目标采样率：优先使用用户设置，否则使用原始采样率
+        int target_sample_rate = (preferred_audio_sample_rate_ > 0) ? 
+                                 preferred_audio_sample_rate_ : original_sample_rate;
+        int target_channels = original_channels;
+        
+        // 确保声道数至少为1，最多为2（立体声）
+        if (target_channels < 1) target_channels = 1;
+        if (target_channels > 2) target_channels = 2;
+        
+        // 确保采样率在合理范围内
+        if (target_sample_rate < 8000) target_sample_rate = 8000;
+        if (target_sample_rate > 96000) target_sample_rate = 48000;
+        
+        LOGI(TAG, "Audio parameters: Original: %dHz %dch, Target: %dHz %dch Format=S16", 
+             original_sample_rate, original_channels, target_sample_rate, target_channels);
+        
+        if (preferred_audio_sample_rate_ > 0) {
+            LOGI(TAG, "Using user-preferred sample rate: %dHz", preferred_audio_sample_rate_);
+        } else {
+            LOGI(TAG, "Using original sample rate: %dHz", original_sample_rate);
+        }
+        
+        // 总是强制转换为S16格式，确保与AAudio兼容
+        if (!audioDecoder->init(audioCodecpar, target_sample_rate, target_channels, AV_SAMPLE_FMT_S16)) {
             LOGE(TAG, "Failed to initialize audio decoder");
             return -1;
         }
@@ -239,9 +276,12 @@ int Player::initializePlayer() {
             return -1;
         }
         
-        // 配置音频渲染器
-        audioRender->configure(44100, 2, AAUDIO_FORMAT_PCM_I16);
+        // 配置音频渲染器使用动态采样率
+        audioRender->configure(target_sample_rate, target_channels, AAUDIO_FORMAT_PCM_I16);
         audioRender->setCallback(audioCallback, this);
+        
+        // 保存当前实际使用的采样率
+        current_audio_sample_rate_ = target_sample_rate;
         
         LOGI(TAG, "Audio decoder and render initialized successfully");
         LOGI(TAG, "Audio info: %dHz, %d channels, Format: %s", 
@@ -402,11 +442,26 @@ int Player::play() {
         return -1;
     }
     if (audioRender) {
-        LOGI(TAG, "AudioRender started");
+        // 检查AAudio实际使用的采样率
+        int32_t actual_sample_rate = audioRender->getActualSampleRate();
+        int32_t actual_channels = audioRender->getActualChannelCount();
+        
+        if (actual_sample_rate != current_audio_sample_rate_) {
+            LOGW(TAG, "AAudio sample rate mismatch: requested=%d, actual=%d", 
+                 current_audio_sample_rate_, actual_sample_rate);
+            // 更新当前采样率为AAudio实际使用的
+            current_audio_sample_rate_ = actual_sample_rate;
+        }
+        
+        LOGI(TAG, "AudioRender started - Final sample rate: %dHz, channels: %d", 
+             actual_sample_rate, actual_channels);
     }
     
     // 初始化音视频同步
     initializeSync();
+    
+    // 初始化音频播放位置
+    audio_playback_position_ = 0.0;
     
     setState(PLAYING);
     LOGI(TAG, "All components started successfully - Player is now PLAYING");
@@ -576,6 +631,7 @@ int Player::stop() {
     
     setState(STOPPED);
     currentPosition = 0.0;
+    audio_playback_position_ = 0.0;
 
     // 清理资源
     cleanup();
@@ -728,7 +784,18 @@ int Player::seek(double position) {
     
     // 5. 更新当前播放位置并重置同步
     currentPosition = targetTimeSeconds;
+    audio_playback_position_ = targetTimeSeconds;  // 同步音频播放位置
+    
+    // 重置同步状态并设置新的开始时间
     resetSync();
+    
+    // 调整系统时间参考，让它与当前播放位置匹配
+    if (sync_initialized_) {
+        auto current_time = std::chrono::steady_clock::now();
+        auto offset = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::duration<double>(targetTimeSeconds));
+        start_time_ = current_time - offset;
+        LOGI(TAG, "Sync reset for seek: position=%.3fs, adjusted start_time", targetTimeSeconds);
+    }
     
     // 6. 如果原来是播放状态，恢复播放
     if (originalState == PLAYING) {
@@ -836,7 +903,20 @@ void Player::onRenderComplete(int64_t pts) {
         // 更新播放位置 - 基于实际渲染的PTS时间戳
         double video_time = ptsToSeconds(pts, video_time_base_);
         currentPosition = video_time;
-        LOGD(TAG, "Position updated: %.3fs (Video PTS: %ld)", currentPosition, (long)pts);
+        
+        // 每隔几帧输出一次详细信息
+        static int render_log_counter = 0;
+        if (++render_log_counter % 30 == 0) {  // 每30帧输出一次
+            LOGD(TAG, "Video rendered: %.3fs (PTS: %ld)", currentPosition, (long)pts);
+            
+            // 输出同步状态（音频为主时钟）
+            if (sync_initialized_) {
+                double audio_pos = audio_playback_position_.load();
+                double av_diff = currentPosition - audio_pos;  // V-A，正值表示视频超前
+                LOGD(TAG, "Audio Master Sync: A=%.3f V=%.3f diff=%.3f (V-A)", 
+                     audio_pos, currentPosition, av_diff);
+            }
+        }
     }
     
     // 更新主时钟
@@ -932,7 +1012,7 @@ void Player::writePCMDataToBuffer(const AudioDecoder::PCMFrame& frame) {
         LOGW(TAG, "Audio buffer overflow: wrote %zu/%zu bytes", written, frame.data_size);
     }
     
-    // 更新音频时钟（使用写入的第一个样本的PTS）
+    // 更新音频时钟 - 现在使用PCM帧中已经调整好的PTS
     if (frame.pts != AV_NOPTS_VALUE) {
         updateAudioClock(frame.pts);
     }
@@ -1046,7 +1126,7 @@ void Player::setState(PlayerState state) {
     LOGI(TAG, "Player state changed to: %d", state);
 }
 
-// 从YUV队列获取帧
+// 从YUV队列获取帧（支持音频同步）
 bool Player::getYUVFrameFromQueue(VideoRender::YUVFrame** frame) {
     if (!yuvFrameQueue) {
         return false;
@@ -1058,11 +1138,52 @@ bool Player::getYUVFrameFromQueue(VideoRender::YUVFrame** frame) {
     }
     
     VideoDecoder::YUVFrame* decoderFrame = nullptr;
-    if (yuvFrameQueue->tryDequeue(decoderFrame)) {
-        // 将解码器帧格式转换为渲染器帧格式
+    
+    // 循环检查帧，实现音频同步
+    while (yuvFrameQueue->tryDequeue(decoderFrame)) {
+        if (!decoderFrame) {
+            continue;
+        }
+        
+        // 获取当前音频时钟作为基准
+        double audio_time = audio_playback_position_.load();
+        double video_frame_time = ptsToSeconds(decoderFrame->pts, video_time_base_);
+        
+        // 计算音视频时间差（使用基于视频帧率计算的帧间隔）
+        double frame_duration = getVideoFrameDuration();
+        double sync_diff = video_frame_time - audio_time + 0.1 + frame_duration;
+        LOGD("sync_diff", "%lf", sync_diff);
+        
+        // 音频为主时钟的同步策略（简化版本，VideoRender负责视频自身时间同步）：
+        
+        // 1. 如果视频帧太晚（落后音频超过100ms），丢弃该帧
+        if (sync_diff < -0.1) {
+            LOGD(TAG, "Dropping very late video frame: V=%.3f A=%.3f diff=%.3f", 
+                 video_frame_time, audio_time, sync_diff);
+            freeYUVFrame(decoderFrame);
+            continue;  // 继续寻找下一帧
+        }
+        
+        // 2. 如果视频帧严重超前音频（超过150ms），适当延迟
+        if (sync_diff > 0.02) {
+            // 视频严重超前音频，休眠20ms让音频追上
+            LOGD(TAG, "Video way ahead by %.3fs, brief pause", sync_diff);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+        
+        // 其他轻微的同步差异交由VideoRender的时间控制处理
+        
+        // 5. 在同步范围内，渲染该帧
         *frame = convertToRenderFrame(decoderFrame);
-        // 释放原始解码器帧
         freeYUVFrame(decoderFrame);
+        
+        // 每隔几帧输出同步信息
+        static int video_sync_log_counter = 0;
+        if (++video_sync_log_counter % 60 == 0) {  // 每60帧输出一次
+            LOGD(TAG, "Video sync: V=%.3f A=%.3f diff=%.3f", 
+                 video_frame_time, audio_time, sync_diff);
+        }
+        
         return (*frame != nullptr);
     }
     
@@ -1169,20 +1290,51 @@ VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame
 int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames) {
     Player* player = static_cast<Player*>(userData);
     if (!player) {
-        // 填充静音
-        memset(audioData, 0, numFrames * 2 * 2); // 2声道 * 2字节(S16)
+        // 填充静音 - 使用默认配置
+        memset(audioData, 0, numFrames * 2 * 2); // 默认2声道 * 2字节(S16)
         return 0; // 继续播放
     }
     
     // 计算需要的音频数据大小
-    size_t bytes_needed = numFrames * 2 * 2; // 2声道 * 2字节(S16)
+    int channels = player->audioDecoder ? player->audioDecoder->getTargetChannels() : 2;
+    size_t bytes_needed = numFrames * channels * 2; // 声道数 * 2字节(S16)
+    
+    // 音频为基准的同步策略 - 音频正常播放，视频来适应音频
+    double audio_time = player->audio_playback_position_.load();  // 音频播放位置
+    double video_time = player->getPosition();  // 视频时间（基于实际渲染的帧）
+    
+    // 音频不再调整播放速度，按标准速度播放
+    size_t adjusted_bytes = bytes_needed;
     
     // 从环形缓冲区读取音频数据
-    size_t bytes_read = player->readPCMDataFromBuffer(audioData, bytes_needed);
+    size_t bytes_read = player->readPCMDataFromBuffer(audioData, adjusted_bytes);
+    
+    // 定期输出同步信息
+    static int sync_log_counter = 0;
+    if (++sync_log_counter % 150 == 0) {  // 每150次回调输出一次（约1秒）
+        double av_sync_diff = audio_time - video_time;
+        LOGD(TAG, "Audio Master Clock: A=%.3f V=%.3f diff=%.3f (A-V)", 
+             audio_time, video_time, av_sync_diff);
+        
+        // 输出缓冲区状态
+        if (player->audioCircularBuffer) {
+            size_t available = player->audioCircularBuffer->availableRead();
+            size_t capacity = player->audioCircularBuffer->capacity();
+            double buffer_percentage = (double)available / capacity * 100.0;
+            LOGD(TAG, "Audio Buffer: %.1f%% (%zu/%zu bytes)", buffer_percentage, available, capacity);
+        }
+    }
     
     if (bytes_read == 0) {
         // 没有音频数据，填充静音
         memset(audioData, 0, bytes_needed);
+        
+        // 输出缓冲区空警告
+        static int empty_buffer_count = 0;
+        if (++empty_buffer_count % 50 == 0) {
+            LOGW(TAG, "Audio buffer empty, filled with silence (count: %d)", empty_buffer_count);
+        }
+        
         return 0; // 继续播放
     }
     
@@ -1201,6 +1353,21 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
         memset(silence_start, 0, bytes_needed - bytes_read);
     }
     
+    // 精确更新音频播放位置
+    if (bytes_read > 0) {
+        int sample_rate = player->audioDecoder ? player->audioDecoder->getTargetSampleRate() : 44100;
+        
+        // 计算实际播放的帧数（标准速度）
+        double frames_played = static_cast<double>(bytes_read) / (channels * 2);
+        double time_increment = frames_played / static_cast<double>(sample_rate);
+        
+        // 更新音频播放位置（音频为基准时钟）
+        player->audio_playback_position_ = player->audio_playback_position_.load() + time_increment;
+        
+        // 同时更新音频时钟，作为主时钟
+        player->updateAudioClockFromPlayback(player->audio_playback_position_.load());
+    }
+    
     return 0; // 继续播放
 }
 
@@ -1214,6 +1381,39 @@ float Player::getVolume() const {
     return volume_;
 }
 
+// 设置音频延迟补偿
+void Player::setAudioDelayCompensation(double delay_seconds) {
+    audio_delay_compensation_ = delay_seconds;
+    LOGI(TAG, "Audio delay compensation set to: %.3f seconds", delay_seconds);
+}
+
+// 获取音频延迟补偿
+double Player::getAudioDelayCompensation() const {
+    return audio_delay_compensation_;
+}
+
+// 设置音频采样率
+void Player::setAudioSampleRate(int sample_rate) {
+    if (sample_rate < 0) {
+        LOGW(TAG, "Invalid sample rate: %d, using 0 (auto)", sample_rate);
+        sample_rate = 0;
+    }
+    
+    preferred_audio_sample_rate_ = sample_rate;
+    LOGI(TAG, "Preferred audio sample rate set to: %d (%s)", 
+         sample_rate, sample_rate == 0 ? "auto" : "Hz");
+}
+
+// 获取当前音频采样率
+int Player::getAudioSampleRate() const {
+    return current_audio_sample_rate_;
+}
+
+// 获取原始音频采样率
+int Player::getOriginalAudioSampleRate() const {
+    return original_audio_sample_rate_;
+}
+
 // 音视频同步方法实现
 
 // 初始化同步
@@ -1221,9 +1421,10 @@ void Player::initializeSync() {
     master_clock_ = 0.0;
     video_clock_ = 0.0;
     audio_clock_ = 0.0;
+    audio_playback_position_ = 0.0;
     start_time_ = std::chrono::steady_clock::now();
     sync_initialized_ = true;
-    LOGI(TAG, "Audio-Video sync initialized");
+    LOGI(TAG, "Audio-Video sync initialized with improved strategy");
 }
 
 // 重置同步状态
@@ -1232,8 +1433,9 @@ void Player::resetSync() {
         master_clock_ = 0.0;
         video_clock_ = 0.0;
         audio_clock_ = 0.0;
+        // 注意：不重置audio_playback_position_，因为它在seek时会被专门设置
         start_time_ = std::chrono::steady_clock::now();
-        LOGI(TAG, "Audio-Video sync reset");
+        LOGI(TAG, "Audio-Video sync reset - clocks cleared, start_time updated");
     }
 }
 
@@ -1245,12 +1447,33 @@ double Player::ptsToSeconds(int64_t pts, AVRational time_base) {
     return static_cast<double>(pts) * time_base.num / time_base.den;
 }
 
+// 获取视频帧间隔（秒）
+double Player::getVideoFrameDuration() {
+    if (video_frame_rate_.num > 0 && video_frame_rate_.den > 0) {
+        // 帧间隔 = 1 / 帧率
+        return static_cast<double>(video_frame_rate_.den) / video_frame_rate_.num;
+    } else {
+        // 如果帧率信息不可用，返回默认值（25fps对应的40ms）
+        return 0.04;
+    }
+}
+
 // 更新主时钟
 void Player::updateMasterClock() {
     if (!sync_initialized_) return;
     
-    // 使用视频时钟作为主时钟
-    master_clock_ = video_clock_.load();
+    // 音频为基准的主时钟策略
+    double audio_time = audio_clock_.load();
+    
+    // 如果音频时钟有效，使用音频时钟作为主时钟
+    if (audio_time > 0.0) {
+        master_clock_ = audio_time;
+    } else {
+        // 音频时钟不可用时，使用系统时间
+        auto current_time = std::chrono::steady_clock::now();
+        auto elapsed_time = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - start_time_).count();
+        master_clock_ = elapsed_time / 1000.0;
+    }
 }
 
 // 更新视频时钟
@@ -1269,6 +1492,14 @@ void Player::updateAudioClock(int64_t pts) {
     audio_clock_ = audio_time;
 }
 
+// 基于播放位置更新音频时钟
+void Player::updateAudioClockFromPlayback(double playback_position) {
+    if (!sync_initialized_) return;
+    
+    // 直接使用播放位置作为音频时钟
+    audio_clock_ = playback_position;
+}
+
 // 获取音视频时间差
 double Player::getClockDiff() {
     if (!sync_initialized_) return 0.0;
@@ -1278,26 +1509,69 @@ double Player::getClockDiff() {
     return audio_clock_.load() - video_clock_.load();
 }
 
-// 是否应该丢弃视频帧
+// 是否应该丢弃视频帧（基于音频主时钟）
 bool Player::shouldDropVideoFrame(int64_t video_pts) {
     if (!sync_initialized_) return false;
     
     double video_time = ptsToSeconds(video_pts, video_time_base_);
-    double audio_time = audio_clock_.load();
+    double audio_time = audio_playback_position_.load();  // 使用音频播放位置作为基准
     
-    // 如果视频滞后音频超过100ms，丢弃该帧
-    if (audio_time - video_time > 0.1) {
-        LOGD(TAG, "Dropping video frame: video_time=%.3f, audio_time=%.3f", video_time, audio_time);
+    // 如果视频滞后音频超过150ms，丢弃该帧
+    double sync_diff = video_time - audio_time;
+    if (sync_diff < -0.15) {
+        LOGD(TAG, "Should drop video frame: V=%.3f A=%.3f diff=%.3f", 
+             video_time, audio_time, sync_diff);
         return true;
     }
     
     return false;
 }
 
-// 音频同步到视频
-void Player::syncAudioToVideo() {
-    // 这个方法可以用于更精细的同步控制
-    // 当前实现在AAudio回调中处理
+// 视频同步到音频（音频为主时钟）
+void Player::syncVideoToAudio() {
+    // 在音频为主时钟的策略中，同步主要在getYUVFrameFromQueue中实现
+    // 这里可以进行一些全局的同步调整
+    
+    if (!sync_initialized_) return;
+    
+    double audio_time = audio_playback_position_.load();
+    double video_time = video_clock_.load();
+    
+    // 计算音视频时间差
+    double sync_diff = video_time - audio_time;
+    
+    // 如果视频严重落后，可以考虑清空部分视频帧队列
+    if (sync_diff < -0.2 && yuvFrameQueue) {
+        // 清空一些过时的视频帧
+        VideoDecoder::YUVFrame* frame = nullptr;
+        int dropped_count = 0;
+        while (dropped_count < 3 && yuvFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freeYUVFrame(frame);
+                dropped_count++;
+            }
+        }
+        if (dropped_count > 0) {
+            LOGD(TAG, "Sync adjustment: dropped %d old video frames", dropped_count);
+        }
+    }
+}
+
+// 获取视频帧的目标显示时间
+double Player::getVideoFrameTargetTime(int64_t pts) {
+    return ptsToSeconds(pts, video_time_base_);
+}
+
+// 检查是否应该立即渲染视频帧
+bool Player::shouldRenderVideoFrameNow(int64_t pts) {
+    if (!sync_initialized_) return true;
+    
+    double frame_time = getVideoFrameTargetTime(pts);
+    double audio_time = audio_playback_position_.load();
+    double sync_diff = frame_time - audio_time;
+    
+    // 如果帧时间与音频时间差异在合理范围内，立即渲染
+    return (sync_diff >= -0.08 && sync_diff <= 0.08);
 }
 
 

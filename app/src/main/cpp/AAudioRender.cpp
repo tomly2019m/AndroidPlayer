@@ -40,6 +40,10 @@ int AAudioRender::start() {
     this->format = AAudioStream_getFormat(stream);
     this->channel_count = AAudioStream_getChannelCount(stream);
     this->sample_rate = AAudioStream_getSampleRate(stream);
+    
+    // 输出AAudio实际使用的参数
+    LOGI(LOG_TAG, "AAudio actual parameters: %dHz, %d channels, format=%d", 
+         this->sample_rate, this->channel_count, this->format);
     result = AAudioStream_requestStart(stream);
     if (result != AAUDIO_OK) {
         LOGE(LOG_TAG, "requestStart failed: %s", AAudio_convertResultToText(result));
@@ -116,5 +120,18 @@ void AAudioRender::configure(int32_t sampleRate, int32_t channelCnt, aaudio_form
     this->sample_rate = sampleRate;
     this->channel_count = channelCnt;
     this->format = fmt;
+}
+
+// 获取AAudio实际使用的参数
+int32_t AAudioRender::getActualSampleRate() const {
+    return this->sample_rate;
+}
+
+int32_t AAudioRender::getActualChannelCount() const {
+    return this->channel_count;
+}
+
+aaudio_format_t AAudioRender::getActualFormat() const {
+    return this->format;
 }
 

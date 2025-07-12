@@ -56,10 +56,11 @@ VideoRender::VideoRender()
     , size_changed_(false)
     , video_time_base_({0, 1})
     , video_frame_rate_({25, 1})
-    , frame_duration_ms_(40.0)
-    , first_pts_(AV_NOPTS_VALUE)
-    , timing_initialized_(false)
     , render_thread_(nullptr)
+    , start_time_(std::chrono::steady_clock::now())
+    , last_frame_pts_(0)
+    , timing_initialized_(false)
+    , frame_duration_ms_(40.0) // 默认25fps = 40ms/帧
     , native_window_(nullptr)
     , surface_ref_(nullptr)
     , java_vm_(nullptr)
@@ -268,32 +269,25 @@ void VideoRender::setVideoTiming(AVRational time_base, AVRational frame_rate) {
     video_time_base_ = time_base;
     video_frame_rate_ = frame_rate;
     
-    // 计算每帧时长（毫秒）
+    // 计算帧间时长（毫秒）
     if (frame_rate.num > 0 && frame_rate.den > 0) {
         frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
     } else {
-        // 默认25fps
-        frame_duration_ms_ = 40.0;
+        frame_duration_ms_ = 40.0; // 默认25fps
     }
-    
-    // 重置时间控制状态
-    first_pts_ = AV_NOPTS_VALUE;
-    timing_initialized_ = false;
     
     LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d, frame_duration: %.2fms", 
          time_base.num, time_base.den, frame_rate.num, frame_rate.den, frame_duration_ms_);
 }
 
-// 重置时间控制状态（用于seek操作）
+// 重置渲染状态（用于seek操作）
 void VideoRender::resetTiming() {
     LOGI(TAG, "Resetting VideoRender timing for seek operation");
     
-    // 重置时间控制状态
-    first_pts_ = AV_NOPTS_VALUE;
+    // 重置时间同步状态
     timing_initialized_ = false;
-    last_frame_time_ = std::chrono::steady_clock::time_point{};
-    
-
+    last_frame_pts_ = 0;
+    start_time_ = std::chrono::steady_clock::now();
     
     LOGI(TAG, "VideoRender timing reset completed");
 }
@@ -364,39 +358,57 @@ void VideoRender::renderThreadFunc() {
             size_changed_ = false;
         }
         
-        // 更新纹理并渲染
-        if (updateYUVTextures(*frame) && performRender()) {
-            rendered_frame_count_++;
-            
-            // 调用渲染完成回调
-            if (render_complete_callback_) {
-                render_complete_callback_(frame->pts);
-            }
-        } else {
-            dropped_frame_count_++;
-        }
+        // 视频自己的时间同步逻辑
+        bool should_render = true;
         
-        // 时间控制：确保按正确的帧率播放
-        if (!timing_initialized_) {
-            // 初始化时间控制
-            first_pts_ = frame->pts;
-            last_frame_time_ = std::chrono::steady_clock::now();
-            timing_initialized_ = true;
-        } else {
-            // 计算当前帧应该的显示时间
-            auto current_time = std::chrono::steady_clock::now();
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                current_time - last_frame_time_).count();
-            
-            // 如果渲染太快，需要等待
-            if (elapsed_ms < frame_duration_ms_) {
-                int sleep_time = static_cast<int>(frame_duration_ms_ - elapsed_ms);
-                if (sleep_time > 0 && sleep_time < 1000) { // 防止异常的等待时间
-                    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_time));
+        if (frame->pts != AV_NOPTS_VALUE) {
+            if (!timing_initialized_) {
+                // 第一帧，初始化时间同步
+                start_time_ = std::chrono::steady_clock::now();
+                last_frame_pts_ = frame->pts;  // 记录第一帧的PTS作为基准
+                timing_initialized_ = true;
+                LOGI(TAG, "Video timing initialized with first frame PTS: %lld", (long long)frame->pts);
+            } else {
+                // 计算当前帧相对于第一帧的时间差
+                double target_seconds = 0.0;
+                if (video_time_base_.den > 0) {
+                    target_seconds = (double)(frame->pts - last_frame_pts_.load()) 
+                                   * video_time_base_.num / video_time_base_.den;
+                } else {
+                    // 如果没有时间基，使用帧率估算
+                    target_seconds = frame_duration_ms_ / 1000.0;
+                }
+                
+                // 计算从开始播放到现在的实际时间
+                auto current_time = std::chrono::steady_clock::now();
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - start_time_);
+                double elapsed_seconds = elapsed.count() / 1000.0;
+                
+                // 如果当前帧太早，需要等待
+                if (target_seconds > elapsed_seconds) {
+                    double wait_time = target_seconds - elapsed_seconds;
+                    if (wait_time > 0 && wait_time < 0.1) { // 最多等待100ms
+                        int wait_ms = static_cast<int>(wait_time * 1000);
+                        LOGD(TAG, "Video frame early, waiting %dms (frame should show at %.3fs, now %.3fs)", 
+                             wait_ms, target_seconds, elapsed_seconds);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+                    }
                 }
             }
-            
-            last_frame_time_ = std::chrono::steady_clock::now();
+        }
+        
+        if (should_render) {
+            // 更新纹理并渲染
+            if (updateYUVTextures(*frame) && performRender()) {
+                rendered_frame_count_++;
+                
+                // 调用渲染完成回调
+                if (render_complete_callback_) {
+                    render_complete_callback_(frame->pts);
+                }
+            } else {
+                dropped_frame_count_++;
+            }
         }
         
         // 渲染完成后释放YUV帧内存

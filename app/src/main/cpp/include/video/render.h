@@ -147,7 +147,7 @@ public:
     void setVideoTiming(AVRational time_base, AVRational frame_rate);
 
     /**
-     * 重置时间控制状态（用于seek操作）
+     * 重置渲染状态（用于seek操作）
      */
     void resetTiming();
 
@@ -260,13 +260,15 @@ private:
     int video_height_;                              // 视频高度
     std::atomic<bool> size_changed_;                // 尺寸变化标志
 
-    // 时间控制
+    // 视频参数（保留用于其他目的）
     AVRational video_time_base_;                    // 视频流时间基
     AVRational video_frame_rate_;                   // 视频帧率
-    double frame_duration_ms_;                      // 每帧时长(毫秒)
-    std::chrono::steady_clock::time_point last_frame_time_; // 上一帧渲染时间
-    int64_t first_pts_;                             // 第一帧PTS
-    bool timing_initialized_;                       // 时间控制是否已初始化
+    
+    // 视频时间同步控制
+    std::chrono::steady_clock::time_point start_time_; // 播放开始时间
+    std::atomic<int64_t> last_frame_pts_;           // 上一帧的PTS
+    std::atomic<bool> timing_initialized_;          // 时间同步是否已初始化
+    double frame_duration_ms_;                      // 帧间时长（毫秒）
 
     // 线程控制
     std::unique_ptr<std::thread> render_thread_;    // 渲染线程

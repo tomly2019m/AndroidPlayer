@@ -34,4 +34,9 @@ public:
 
     // 参数p为true时表示暂停，为false时表示取消暂停
     int pause(bool p);
+    
+    // 获取AAudio实际使用的参数
+    int32_t getActualSampleRate() const;
+    int32_t getActualChannelCount() const;
+    aaudio_format_t getActualFormat() const;
 };
