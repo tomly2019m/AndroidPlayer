@@ -8,7 +8,14 @@
 #include <chrono>
 #include <cstring>
 
+// stb_image实现在stb_image_wrapper.cpp中
+#include "util/stb_image.h"
+
 #define TAG "VideoRender"
+
+// 静态成员变量定义
+std::unordered_map<std::string, std::shared_ptr<VideoRender::ImageCache>> VideoRender::image_cache_map_;
+std::mutex VideoRender::image_cache_mutex_;
 
 // 顶点着色器源代码 (OpenGL ES 3.0)
 const char* VideoRender::vertex_shader_source_ = R"(#version 300 es
@@ -120,9 +127,8 @@ VideoRender::VideoRender()
     , watermark_y_(0.8f)
     , watermark_scale_(0.2f)
     , watermark_alpha_(0.8f)
-    , watermark_width_(0)
-    , watermark_height_(0)
-    , watermark_data_(nullptr)
+    , watermark_cache_(nullptr)
+    , watermark_path_("")
     , yuv_frame_get_callback_(nullptr)
     , render_complete_callback_(nullptr)
     , rendered_frame_count_(0)
@@ -135,6 +141,8 @@ VideoRender::VideoRender()
 VideoRender::~VideoRender() {
     stop();
     cleanup();
+    // 清理水印缓存引用
+    watermark_cache_.reset();
     LOGI(TAG, "VideoRender destroyed");
 }
 
@@ -716,7 +724,7 @@ bool VideoRender::performRender() {
     // 渲染水印（如果启用）
     if (watermark_enabled_) {
         // 如果水印纹理还没有创建，在渲染线程中创建
-        if (watermark_texture_ == 0 && watermark_data_) {
+        if (watermark_texture_ == 0 && watermark_cache_ && watermark_cache_->data) {
             LOGI(TAG, "Creating watermark texture in render thread");
             if (!createWatermarkTexture()) {
                 LOGE(TAG, "Failed to create watermark texture in render thread");
@@ -911,6 +919,36 @@ void VideoRender::setState(State new_state) {
     LOGI(TAG, "VideoRender state changed to: %d", static_cast<int>(new_state));
 }
 
+// 图片缓存管理方法实现
+
+// 从缓存中获取图片数据
+std::shared_ptr<VideoRender::ImageCache> VideoRender::getImageFromCache(const std::string& path) {
+    std::lock_guard<std::mutex> lock(image_cache_mutex_);
+    auto it = image_cache_map_.find(path);
+    if (it != image_cache_map_.end()) {
+        LOGI(TAG, "Found image in cache: %s", path.c_str());
+        return it->second;
+    }
+    return nullptr;
+}
+
+// 将图片数据添加到缓存
+void VideoRender::addImageToCache(const std::string& path, std::shared_ptr<ImageCache> cache) {
+    std::lock_guard<std::mutex> lock(image_cache_mutex_);
+    image_cache_map_[path] = cache;
+    LOGI(TAG, "Added image to cache: %s (%dx%d, %d channels)", 
+         path.c_str(), cache->width, cache->height, cache->channels);
+}
+
+// 清理图片缓存
+void VideoRender::clearImageCache() {
+    std::lock_guard<std::mutex> lock(image_cache_mutex_);
+    image_cache_map_.clear();
+    LOGI(TAG, "Image cache cleared");
+}
+
+// 水印相关方法实现
+
 // 设置水印
 bool VideoRender::setWatermark(const char* watermark_path, float x, float y, float scale, float alpha) {
     if (!watermark_path || strlen(watermark_path) == 0) {
@@ -926,6 +964,7 @@ bool VideoRender::setWatermark(const char* watermark_path, float x, float y, flo
     watermark_y_ = y;
     watermark_scale_ = scale;
     watermark_alpha_ = alpha;
+    watermark_path_ = watermark_path;
     
     // 加载水印图片
     if (!loadWatermarkImage(watermark_path)) {
@@ -944,6 +983,7 @@ void VideoRender::clearWatermark() {
     LOGI(TAG, "Clearing watermark");
     watermark_enabled_ = false;
     cleanupWatermark();
+    // 注意：我们不清理全局图片缓存，因为其他实例可能还在使用
 }
 
 // 是否启用水印
@@ -953,68 +993,54 @@ bool VideoRender::isWatermarkEnabled() const {
 
 // 加载水印图片
 bool VideoRender::loadWatermarkImage(const char* watermark_path) {
-    // 简化实现：创建一个测试水印图案
-    // 实际项目中可以使用stb_image或其他图片加载库
-    
-    LOGI(TAG, "Loading watermark from: %s", watermark_path);
-    
-    // 创建一个简单的64x64像素的测试水印
-    watermark_width_ = 64;
-    watermark_height_ = 64;
-    
-    // 清理之前的数据
-    if (watermark_data_) {
-        delete[] watermark_data_;
+    if (!watermark_path || strlen(watermark_path) == 0) {
+        LOGE(TAG, "Invalid watermark path");
+        return false;
     }
     
-    // 分配内存 (RGBA格式)
-    watermark_data_ = new unsigned char[watermark_width_ * watermark_height_ * 4];
+    std::string path(watermark_path);
+    LOGI(TAG, "Loading watermark from: %s", path.c_str());
     
-    // 创建一个简单的测试图案（彩色方块）
-    for (int y = 0; y < watermark_height_; y++) {
-        for (int x = 0; x < watermark_width_; x++) {
-            int index = (y * watermark_width_ + x) * 4;
-            
-            // 创建渐变色彩方块
-            float fx = (float)x / watermark_width_;
-            float fy = (float)y / watermark_height_;
-            
-            if (x < 32 && y < 32) {
-                // 左上角红色渐变
-                watermark_data_[index] = (unsigned char)(255 * fx);     // R
-                watermark_data_[index + 1] = 0;                         // G
-                watermark_data_[index + 2] = 0;                         // B
-                watermark_data_[index + 3] = 180;                       // A
-            } else if (x >= 32 && y < 32) {
-                // 右上角绿色渐变
-                watermark_data_[index] = 0;                             // R
-                watermark_data_[index + 1] = (unsigned char)(255 * fx); // G
-                watermark_data_[index + 2] = 0;                         // B
-                watermark_data_[index + 3] = 180;                       // A
-            } else if (x < 32 && y >= 32) {
-                // 左下角蓝色渐变
-                watermark_data_[index] = 0;                             // R
-                watermark_data_[index + 1] = 0;                         // G
-                watermark_data_[index + 2] = (unsigned char)(255 * fy); // B
-                watermark_data_[index + 3] = 180;                       // A
-            } else {
-                // 右下角白色渐变
-                unsigned char val = (unsigned char)(255 * (fx + fy) / 2);
-                watermark_data_[index] = val;                           // R
-                watermark_data_[index + 1] = val;                       // G
-                watermark_data_[index + 2] = val;                       // B
-                watermark_data_[index + 3] = 180;                       // A
-            }
-        }
+    // 先检查缓存中是否已有该图片
+    watermark_cache_ = getImageFromCache(path);
+    if (watermark_cache_) {
+        LOGI(TAG, "Using cached watermark image: %dx%d", 
+             watermark_cache_->width, watermark_cache_->height);
+        return true;
     }
     
-    LOGI(TAG, "Test watermark created: %dx%d", watermark_width_, watermark_height_);
+    // 缓存中没有，需要加载图片
+    LOGI(TAG, "Loading new watermark image from file: %s", path.c_str());
+    
+    // 使用stb_image加载图片
+    int width, height, channels;
+    unsigned char* image_data = stbi_load(path.c_str(), &width, &height, &channels, 4); // 强制RGBA
+    
+    if (!image_data) {
+        LOGE(TAG, "Failed to load watermark image: %s", stbi_failure_reason());
+        return false;
+    }
+    
+    LOGI(TAG, "Watermark image loaded successfully: %dx%d, %d channels", width, height, channels);
+    
+    // 创建缓存对象
+    watermark_cache_ = std::make_shared<ImageCache>();
+    watermark_cache_->data = image_data;
+    watermark_cache_->width = width;
+    watermark_cache_->height = height;
+    watermark_cache_->channels = 4; // 强制RGBA
+    watermark_cache_->path = path;
+    
+    // 添加到缓存
+    addImageToCache(path, watermark_cache_);
+    
+    LOGI(TAG, "Watermark image cached: %dx%d", width, height);
     return true;
 }
 
 // 创建水印纹理
 bool VideoRender::createWatermarkTexture() {
-    if (!watermark_data_) {
+    if (!watermark_cache_ || !watermark_cache_->data) {
         LOGE(TAG, "No watermark data available");
         return false;
     }
@@ -1075,8 +1101,8 @@ bool VideoRender::createWatermarkTexture() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     
     // 上传纹理数据
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, watermark_width_, watermark_height_,
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, watermark_data_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, watermark_cache_->width, watermark_cache_->height,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, watermark_cache_->data);
     
     if (!checkGLError("Create watermark texture")) {
         return false;
@@ -1174,13 +1200,9 @@ void VideoRender::cleanupWatermark() {
         watermark_fragment_shader_ = 0;
     }
     
-    if (watermark_data_) {
-        delete[] watermark_data_;
-        watermark_data_ = nullptr;
-    }
-    
-    watermark_width_ = 0;
-    watermark_height_ = 0;
+    // 清理水印缓存引用
+    watermark_cache_.reset();
+    watermark_path_.clear();
     
     LOGI(TAG, "Watermark resources cleaned up");
 }

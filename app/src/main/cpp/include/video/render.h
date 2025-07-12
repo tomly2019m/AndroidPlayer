@@ -12,12 +12,16 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <unordered_map>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <GLES3/gl3ext.h>
 #include <jni.h>
+
+// 包含stb_image.h用于ImageCache析构函数
+#include "util/stb_image.h"
 
 extern "C" {
 #include "libavutil/frame.h"
@@ -37,6 +41,24 @@ public:
         PAUSED,         // 暂停
         STOPPED,        // 已停止
         ERROR           // 错误状态
+    };
+
+    // 图片缓存结构
+    struct ImageCache {
+        unsigned char* data;
+        int width;
+        int height;
+        int channels;
+        std::string path;
+        
+        ImageCache() : data(nullptr), width(0), height(0), channels(0) {}
+        
+        ~ImageCache() {
+            if (data) {
+                stbi_image_free(data);
+                data = nullptr;
+            }
+        }
     };
 
     // YUV帧数据结构（与解码器保持一致）
@@ -293,6 +315,25 @@ private:
      */
     void cleanupWatermark();
 
+    /**
+     * 从缓存中获取图片数据
+     * @param path 图片路径
+     * @return 图片缓存指针，如果不存在则返回nullptr
+     */
+    static std::shared_ptr<ImageCache> getImageFromCache(const std::string& path);
+
+    /**
+     * 将图片数据添加到缓存
+     * @param path 图片路径
+     * @param cache 图片缓存
+     */
+    static void addImageToCache(const std::string& path, std::shared_ptr<ImageCache> cache);
+
+    /**
+     * 清理图片缓存
+     */
+    static void clearImageCache();
+
 
 
 private:
@@ -365,8 +406,12 @@ private:
     float watermark_x_, watermark_y_;               // 水印位置
     float watermark_scale_;                         // 水印缩放比例
     float watermark_alpha_;                         // 水印透明度
-    int watermark_width_, watermark_height_;        // 水印图片尺寸
-    unsigned char* watermark_data_;                 // 水印图片数据
+    std::shared_ptr<ImageCache> watermark_cache_;   // 水印图片缓存
+    std::string watermark_path_;                    // 水印图片路径
+    
+    // 静态图片缓存（所有VideoRender实例共享）
+    static std::unordered_map<std::string, std::shared_ptr<ImageCache>> image_cache_map_;
+    static std::mutex image_cache_mutex_;           // 图片缓存互斥锁
 
     // 回调函数
     YUVFrameGetCallback yuv_frame_get_callback_;    // YUV帧获取回调

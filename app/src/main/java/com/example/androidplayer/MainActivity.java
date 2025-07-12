@@ -157,7 +157,7 @@ public class MainActivity extends AppCompatActivity {
             // 先停止进度更新
             shouldUpdateProgress = false;
             isUserSeeking = false;
-            
+
             // 清除Handler中的所有消息
             mHandler.removeCallbacksAndMessages(null);
             
@@ -202,11 +202,11 @@ public class MainActivity extends AppCompatActivity {
         Button setWatermark = findViewById(R.id.btnSetWatermark);
         setWatermark.setOnClickListener(v -> {
             Log.i(TAG, "Set watermark button clicked");
-            // 使用测试水印路径（实际上会创建程序内置的测试水印）
-            String watermarkPath = "test_watermark";
+            // 使用实际的图片文件路径
+            String watermarkPath = "/sdcard/fingerprint.png";
             
             // 设置水印在右下角，缩放为20%，透明度80%
-            int result = player.setWatermark(watermarkPath, 0.8f, 0.8f, 0.2f, 0.8f);
+            int result = player.setWatermark(watermarkPath, 0.8f, 0.8f, 0.5f, 0.8f);
             
             if (result == 0) {
                 Log.i(TAG, "Watermark set successfully");

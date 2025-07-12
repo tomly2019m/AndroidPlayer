@@ -48,10 +48,13 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         AAudioRender.cpp
         ANWRender.cpp
         native_lib.cpp
+        # 添加stb_image包装文件
+        src/util/stb_image_wrapper.cpp
         # 添加src目录中的所有源文件
         ${SRC_FILES}
         # 显式添加环形缓冲区实现文件
         src/util/circular_buffer.cpp
+        
         player.cpp
 )
 
