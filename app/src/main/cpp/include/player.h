@@ -3,6 +3,7 @@
 //
 #include "demuxer/demuxer.h"
 #include "util/queue.h"
+#include "util/circular_buffer.h"
 #include "video/decoder.h"
 #include "video/render.h"
 #include "audio/decoder.h"
@@ -86,7 +87,7 @@ private:
     std::unique_ptr<AudioDecoder> audioDecoder;          // 音频解码器
     std::unique_ptr<AAudioRender> audioRender;           // 音频渲染器
     std::unique_ptr<ThreadSafeQueue<AVPacket*>> audioPacketQueue;  // 音频数据包队列
-    std::unique_ptr<ThreadSafeQueue<AudioDecoder::PCMFrame*>> pcmFrameQueue;  // PCM帧队列
+    std::unique_ptr<CircularBuffer> audioCircularBuffer;  // 音频环形缓冲区，替代PCM帧队列
     
     // 输出文件 (保留但不使用)
     std::ofstream yuvFile;                               // YUV输出文件流
@@ -115,8 +116,10 @@ private:
     // 音频队列操作
     bool getAudioPacketFromQueue(AVPacket** packet);         // 从队列获取音频数据包
     void putAudioPacketToQueue(AVPacket* packet);            // 向队列添加音频数据包
-    bool getPCMFrameFromQueue(AudioDecoder::PCMFrame** frame); // 从PCM队列获取帧
-    void putPCMFrameToQueue(AudioDecoder::PCMFrame* frame);   // 向PCM队列添加帧
+    
+    // 音频环形缓冲区操作
+    void writePCMDataToBuffer(const AudioDecoder::PCMFrame& frame);  // 将PCM帧数据写入环形缓冲区
+    size_t readPCMDataFromBuffer(void* data, size_t size);    // 从环形缓冲区读取PCM数据
     
     // 文件操作 (保留但不使用)
     bool initYUVFile();                                 // 初始化YUV输出文件
@@ -127,9 +130,7 @@ private:
     void freeYUVFrame(VideoDecoder::YUVFrame* frame);   // 释放YUV帧内存
     VideoRender::YUVFrame* convertToRenderFrame(const VideoDecoder::YUVFrame* decoderFrame); // 转换为渲染帧格式
     
-    // PCM帧转换和清理
-    AudioDecoder::PCMFrame* copyPCMFrame(const AudioDecoder::PCMFrame& srcFrame);  // 复制PCM帧
-    void freePCMFrame(AudioDecoder::PCMFrame* frame);   // 释放PCM帧内存
+    // PCM帧处理（不再需要复制和释放，直接写入环形缓冲区）
     
     // AAudio回调函数
     static int audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames);

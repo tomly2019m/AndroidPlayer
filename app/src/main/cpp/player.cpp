@@ -135,12 +135,13 @@ int Player::initializePlayer() {
     }
     LOGI(TAG, "YUV frame queue created");
     
-    pcmFrameQueue = std::make_unique<ThreadSafeQueue<AudioDecoder::PCMFrame*>>(100); // PCM队列大小100
-    if (!pcmFrameQueue) {
-        LOGE(TAG, "Failed to create PCM frame queue");
+    // 创建音频环形缓冲区 (1MB容量，足够存储约5秒44.1KHz立体声16位音频)
+    audioCircularBuffer = std::make_unique<CircularBuffer>(1024 * 1024);
+    if (!audioCircularBuffer) {
+        LOGE(TAG, "Failed to create audio circular buffer");
         return -1;
     }
-    LOGI(TAG, "PCM frame queue created");
+    LOGI(TAG, "Audio circular buffer created (1MB capacity)");
     
     // 2. 创建并初始化解复用器
     demuxer = std::make_unique<Demuxer>();
@@ -534,16 +535,10 @@ int Player::stop() {
         LOGI(TAG, "YUV frame queue cleared: %d frames released", frameCount);
     }
     
-    if (pcmFrameQueue) {
-        AudioDecoder::PCMFrame* frame = nullptr;
-        int frameCount = 0;
-        while (pcmFrameQueue->tryDequeue(frame)) {
-            if (frame) {
-                freePCMFrame(frame);
-                frameCount++;
-            }
-        }
-        LOGI(TAG, "PCM frame queue cleared: %d frames released", frameCount);
+    // 清空音频环形缓冲区
+    if (audioCircularBuffer) {
+        audioCircularBuffer->clear();
+        LOGI(TAG, "Audio circular buffer cleared");
     }
     
     // 第三阶段：停止所有线程
@@ -668,14 +663,9 @@ int Player::seek(double position) {
         }
     }
     
-    // 清空PCM帧队列
-    if (pcmFrameQueue) {
-        AudioDecoder::PCMFrame* frame = nullptr;
-        while (pcmFrameQueue->tryDequeue(frame)) {
-            if (frame) {
-                freePCMFrame(frame);
-            }
-        }
+    // 清空音频环形缓冲区
+    if (audioCircularBuffer) {
+        audioCircularBuffer->clear();
     }
     
     // 3. 执行精确文件跳转
@@ -830,11 +820,8 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
 
 // PCM帧回调（从音频解码器接收PCM帧）
 void Player::onPCMFrame(const AudioDecoder::PCMFrame& frame) {
-    // 将PCM帧放入队列供音频渲染器使用
-    AudioDecoder::PCMFrame* frameCopy = copyPCMFrame(frame);
-    if (frameCopy) {
-        putPCMFrameToQueue(frameCopy);
-    }
+    // 将PCM帧数据写入环形缓冲区供音频渲染器使用
+    writePCMDataToBuffer(frame);
     
     // 注意：不在这里更新播放位置！
     // 音频时间同步将在AAudio回调中处理
@@ -932,6 +919,35 @@ void Player::putAudioPacketToQueue(AVPacket* packet) {
     }
 }
 
+// 将PCM帧数据写入环形缓冲区
+void Player::writePCMDataToBuffer(const AudioDecoder::PCMFrame& frame) {
+    if (!audioCircularBuffer || !frame.data || frame.data_size == 0) {
+        return;
+    }
+    
+    // 写入PCM数据到环形缓冲区
+    size_t written = audioCircularBuffer->write(frame.data, frame.data_size);
+    
+    if (written != frame.data_size) {
+        LOGW(TAG, "Audio buffer overflow: wrote %zu/%zu bytes", written, frame.data_size);
+    }
+    
+    // 更新音频时钟（使用写入的第一个样本的PTS）
+    if (frame.pts != AV_NOPTS_VALUE) {
+        updateAudioClock(frame.pts);
+    }
+}
+
+// 从环形缓冲区读取PCM数据
+size_t Player::readPCMDataFromBuffer(void* data, size_t size) {
+    if (!audioCircularBuffer || !data || size == 0) {
+        return 0;
+    }
+    
+    // 从环形缓冲区读取数据
+    return audioCircularBuffer->read(data, size);
+}
+
 // 初始化YUV输出文件
 bool Player::initYUVFile() {
     yuvFile.open(yuvFilePath, std::ios::binary | std::ios::out | std::ios::trunc);
@@ -1006,15 +1022,10 @@ void Player::cleanup() {
         yuvFrameQueue.reset();
     }
     
-    // 清理PCM帧队列
-    if (pcmFrameQueue) {
-        AudioDecoder::PCMFrame* frame = nullptr;
-        while (pcmFrameQueue->tryDequeue(frame)) {
-            if (frame) {
-                freePCMFrame(frame);
-            }
-        }
-        pcmFrameQueue.reset();
+    // 清理音频环形缓冲区
+    if (audioCircularBuffer) {
+        audioCircularBuffer->clear();
+        audioCircularBuffer.reset();
     }
     
     // 清理Surface的全局引用
@@ -1076,43 +1087,7 @@ void Player::putYUVFrameToQueue(VideoDecoder::YUVFrame* frame) {
     }
 }
 
-// 从PCM队列获取帧
-bool Player::getPCMFrameFromQueue(AudioDecoder::PCMFrame** frame) {
-    if (!pcmFrameQueue) {
-        return false;
-    }
-    
-    // 如果播放器已停止或者不在播放状态，不再提供帧
-    if (currentState == STOPPED || currentState == ERROR || currentState == IDLE) {
-        return false;
-    }
-    
-    AudioDecoder::PCMFrame* frameItem = nullptr;
-    if (pcmFrameQueue->tryDequeue(frameItem)) {
-        *frame = frameItem;
-        return true;
-    }
-    
-    return false;
-}
-
-// 向PCM队列添加帧
-void Player::putPCMFrameToQueue(AudioDecoder::PCMFrame* frame) {
-    if (!pcmFrameQueue || !frame) {
-        if (frame) {
-            freePCMFrame(frame);
-        }
-        return;
-    }
-    
-    try {
-        // 添加PCM帧到队列（会自动等待队列有空间）
-        pcmFrameQueue->enqueue(frame);
-    } catch (const std::exception& e) {
-        LOGE(TAG, "Error enqueuing PCM frame: %s", e.what());
-        freePCMFrame(frame);
-    }
-}
+// PCM帧队列相关方法已被环形缓冲区替代
 
 // 复制YUV帧
 VideoDecoder::YUVFrame* Player::copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame) {
@@ -1188,36 +1163,7 @@ VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame
     return renderFrame;
 }
 
-// 复制PCM帧
-AudioDecoder::PCMFrame* Player::copyPCMFrame(const AudioDecoder::PCMFrame& srcFrame) {
-    AudioDecoder::PCMFrame* newFrame = new AudioDecoder::PCMFrame();
-    
-    // 复制基本信息
-    newFrame->sample_rate = srcFrame.sample_rate;
-    newFrame->channels = srcFrame.channels;
-    newFrame->samples_per_channel = srcFrame.samples_per_channel;
-    newFrame->sample_format = srcFrame.sample_format;
-    newFrame->pts = srcFrame.pts;
-    newFrame->data_size = srcFrame.data_size;
-    
-    // 分配内存并复制数据
-    if (srcFrame.data && srcFrame.data_size > 0) {
-        newFrame->data = new uint8_t[srcFrame.data_size];
-        memcpy(newFrame->data, srcFrame.data, srcFrame.data_size);
-    } else {
-        newFrame->data = nullptr;
-    }
-    
-    return newFrame;
-}
-
-// 释放PCM帧内存
-void Player::freePCMFrame(AudioDecoder::PCMFrame* frame) {
-    if (frame) {
-        delete[] frame->data;
-        delete frame;
-    }
-}
+// PCM帧复制和释放方法已被环形缓冲区替代
 
 // AAudio回调函数
 int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames) {
@@ -1228,63 +1174,32 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
         return 0; // 继续播放
     }
     
-    // 获取PCM帧
-    AudioDecoder::PCMFrame* frame = nullptr;
-    if (!player->getPCMFrameFromQueue(&frame) || !frame) {
+    // 计算需要的音频数据大小
+    size_t bytes_needed = numFrames * 2 * 2; // 2声道 * 2字节(S16)
+    
+    // 从环形缓冲区读取音频数据
+    size_t bytes_read = player->readPCMDataFromBuffer(audioData, bytes_needed);
+    
+    if (bytes_read == 0) {
         // 没有音频数据，填充静音
-        memset(audioData, 0, numFrames * 2 * 2); // 2声道 * 2字节(S16)
+        memset(audioData, 0, bytes_needed);
         return 0; // 继续播放
     }
     
-    // 更新音频时钟
-    if (frame->pts != AV_NOPTS_VALUE) {
-        player->updateAudioClock(frame->pts);
+    // 应用音量控制
+    if (player->volume_ < 1.0f) {
+        int16_t* samples = static_cast<int16_t*>(audioData);
+        int32_t sample_count = bytes_read / 2; // S16格式，每样本2字节
+        for (int32_t i = 0; i < sample_count; i++) {
+            samples[i] = static_cast<int16_t>(samples[i] * player->volume_);
+        }
     }
     
-    // 检查音视频同步
-    double clock_diff = player->getClockDiff();
-    if (abs(clock_diff) > 0.1) { // 100ms的同步阈值
-        LOGD(TAG, "Audio-Video sync diff: %.3fs (Audio PTS: %ld)", clock_diff, (long)frame->pts);
-        
-        if (clock_diff > 0.1) {
-            // 音频超前，需要等待视频
-            player->freePCMFrame(frame);
-            memset(audioData, 0, numFrames * 2 * 2);
-            return 0;
-        }
-        // 音频滞后的情况由视频处理（丢帧）
+    // 如果读取的数据不够，用静音填充剩余部分
+    if (bytes_read < bytes_needed) {
+        uint8_t* silence_start = static_cast<uint8_t*>(audioData) + bytes_read;
+        memset(silence_start, 0, bytes_needed - bytes_read);
     }
-    
-    // 计算需要复制的数据大小
-    int32_t samples_needed = numFrames * 2; // 2声道
-    int32_t samples_available = frame->samples_per_channel * frame->channels;
-    int32_t samples_to_copy = std::min(samples_needed, samples_available);
-    int32_t bytes_to_copy = samples_to_copy * 2; // S16格式，每样本2字节
-    
-    // 复制音频数据
-    if (frame->data && bytes_to_copy > 0) {
-        memcpy(audioData, frame->data, bytes_to_copy);
-        
-        // 应用音量控制
-        if (player->volume_ < 1.0f) {
-            int16_t* samples = static_cast<int16_t*>(audioData);
-            for (int32_t i = 0; i < samples_to_copy; i++) {
-                samples[i] = static_cast<int16_t>(samples[i] * player->volume_);
-            }
-        }
-        
-        // 如果数据不够，用静音填充剩余部分
-        if (bytes_to_copy < numFrames * 2 * 2) {
-            uint8_t* silence_start = static_cast<uint8_t*>(audioData) + bytes_to_copy;
-            memset(silence_start, 0, numFrames * 2 * 2 - bytes_to_copy);
-        }
-    } else {
-        // 没有有效数据，填充静音
-        memset(audioData, 0, numFrames * 2 * 2);
-    }
-    
-    // 释放PCM帧
-    player->freePCMFrame(frame);
     
     return 0; // 继续播放
 }
