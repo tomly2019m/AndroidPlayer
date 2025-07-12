@@ -81,4 +81,13 @@
         app:layout_constraintStart_toEndOf="@+id/btnSetWatermark"
         app:layout_constraintTop_toTopOf="@+id/btnSetWatermark" />
 
+    <Button
+        android:id="@+id/btnSelectVideo"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="选择视频"
+        app:layout_constraintStart_toStartOf="@+id/btnSetWatermark"
+        app:layout_constraintTop_toBottomOf="@+id/btnSetWatermark" />
+
 </androidx.constraintlayout.widget.ConstraintLayout>

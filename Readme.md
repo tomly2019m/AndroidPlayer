@@ -2,6 +2,16 @@
 
 ### day3
 
+#### 演示视频
+
+<video src="Readme.assets/Screenrecording_20250712_170055.mp4"></video>
+
+如果看不到视频，视频文件在`Readme.assets/Screenrecording_20250712_170055.mp4`中
+
+
+
+
+
 #### 整体架构
 
 ![0CAFE3D65D9070F87B99B8E2E2906A25](Readme.assets/0CAFE3D65D9070F87B99B8E2E2906A25.png)

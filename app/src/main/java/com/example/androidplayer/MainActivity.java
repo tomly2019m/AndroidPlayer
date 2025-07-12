@@ -1,6 +1,7 @@
 package com.example.androidplayer;
 
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 
 import android.content.Intent;
@@ -17,10 +18,13 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.widget.Button;
 import android.widget.SeekBar;
+import android.widget.Toast;
 
 import com.example.androidplayer.databinding.ActivityMainBinding;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends AppCompatActivity {
     private static final String TAG = "AndroidPlayer";
@@ -71,7 +75,7 @@ public class MainActivity extends AppCompatActivity {
         //player.test();
 
         player.setDataSource("file:/sdcard/857852097_nb3-1-16.mp4");
-//        player.setDataSource("file:/sdcard/test2_tlp.mp4");
+        player.setDataSource("file:/sdcard/test-tlp.mp4");
 
         ((SurfaceView) findViewById(R.id.surfaceView)).getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -227,11 +231,18 @@ public class MainActivity extends AppCompatActivity {
             
             if (result == 0) {
                 Log.i(TAG, "Watermark cleared successfully");
-                // 可以在这里添加Toast提示
+                Toast.makeText(this, "水印已清除", Toast.LENGTH_SHORT).show();
             } else {
                 Log.e(TAG, "Failed to clear watermark, error code: " + result);
-                // 可以在这里添加错误提示
+                Toast.makeText(this, "清除水印失败", Toast.LENGTH_SHORT).show();
             }
+        });
+
+        // 选择视频按钮
+        Button selectVideo = findViewById(R.id.btnSelectVideo);
+        selectVideo.setOnClickListener(v -> {
+            Log.i(TAG, "Select video button clicked");
+            showVideoSelector();
         });
 
         mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -344,5 +355,91 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         }
+    }
+
+    // 显示视频选择器
+    private void showVideoSelector() {
+        // 扫描sdcard目录下的视频文件
+        List<File> videoFiles = scanVideoFiles();
+        
+        if (videoFiles.isEmpty()) {
+            Toast.makeText(this, "未找到视频文件", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        
+        // 创建文件名数组用于对话框显示
+        String[] fileNames = new String[videoFiles.size()];
+        for (int i = 0; i < videoFiles.size(); i++) {
+            File file = videoFiles.get(i);
+            // 显示文件名和大小
+            double sizeMB = file.length() / 1024.0 / 1024.0;
+            fileNames[i] = file.getName() + " (" + String.format("%.1f MB", sizeMB) + ")";
+        }
+        
+        // 创建选择对话框
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("选择视频文件")
+               .setItems(fileNames, (dialog, which) -> {
+                   File selectedFile = videoFiles.get(which);
+                   Log.i(TAG, "Selected video: " + selectedFile.getAbsolutePath());
+                   
+                   // 停止当前播放
+                   player.stop();
+                   ((Button) findViewById(R.id.button)).setText("播放");
+                   ((SeekBar) findViewById(R.id.seekBar)).setProgress(0);
+                   
+                   // 设置新的视频源
+                   String videoPath = "file:" + selectedFile.getAbsolutePath();
+                   player.setDataSource(videoPath);
+                   
+                   Toast.makeText(this, "已选择: " + selectedFile.getName(), Toast.LENGTH_SHORT).show();
+               })
+               .setNegativeButton("取消", null)
+               .show();
+    }
+    
+    // 扫描sdcard目录下的视频文件
+    private List<File> scanVideoFiles() {
+        List<File> videoFiles = new ArrayList<>();
+        File sdcardDir = new File("/sdcard/");
+        
+        if (!sdcardDir.exists() || !sdcardDir.isDirectory()) {
+            Log.e(TAG, "sdcard directory not accessible");
+            return videoFiles;
+        }
+        
+        try {
+            scanVideoFilesRecursive(sdcardDir, videoFiles, 2); // 最多扫描2层深度
+        } catch (Exception e) {
+            Log.e(TAG, "Error scanning video files: " + e.getMessage());
+        }
+        
+        Log.i(TAG, "Found " + videoFiles.size() + " video files");
+        return videoFiles;
+    }
+    
+    // 递归扫描视频文件
+    private void scanVideoFilesRecursive(File dir, List<File> videoFiles, int maxDepth) {
+        if (maxDepth <= 0) return;
+        
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        
+        for (File file : files) {
+            if (file.isDirectory() && !file.getName().startsWith(".")) {
+                // 递归扫描子目录，但跳过隐藏目录
+                scanVideoFilesRecursive(file, videoFiles, maxDepth - 1);
+            } else if (file.isFile() && isVideoFile(file)) {
+                videoFiles.add(file);
+            }
+        }
+    }
+    
+    // 判断是否为视频文件
+    private boolean isVideoFile(File file) {
+        String name = file.getName().toLowerCase();
+        return name.endsWith(".mp4") || name.endsWith(".avi") || name.endsWith(".mkv") || 
+               name.endsWith(".mov") || name.endsWith(".wmv") || name.endsWith(".flv") ||
+               name.endsWith(".3gp") || name.endsWith(".webm");
     }
 }
