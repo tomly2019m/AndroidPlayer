@@ -412,6 +412,14 @@ AVRational Demuxer::getVideoTimeBase() const {
     return format_context_->streams[video_stream_index_]->time_base;
 }
 
+// 获取音频流时间基
+AVRational Demuxer::getAudioTimeBase() const {
+    if (format_context_ == nullptr || audio_stream_index_ == -1) {
+        return {0, 1};
+    }
+    return format_context_->streams[audio_stream_index_]->time_base;
+}
+
 // 获取视频流帧率
 AVRational Demuxer::getVideoFrameRate() const {
     if (format_context_ == nullptr || video_stream_index_ == -1) {

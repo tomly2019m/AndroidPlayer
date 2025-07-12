@@ -5,10 +5,14 @@
 #include "util/queue.h"
 #include "video/decoder.h"
 #include "video/render.h"
+#include "audio/decoder.h"
+#include "AAudioRender.h"
 #include <string>
 #include <jni.h>
 #include <fstream>
 #include <memory>
+#include <atomic>
+#include <chrono>
 
 extern "C" {
 #include "libavcodec/avcodec.h"
@@ -48,6 +52,10 @@ public:
     double getDuration() const;     // 获取总时长
     double getPosition() const;     // 获取当前位置
 
+    // 音频控制
+    void setVolume(float volume);   // 设置音量 (0.0-1.0)
+    float getVolume() const;        // 获取当前音量
+
 private:
     PlayerState currentState;    // 当前播放器状态
     std::string dataSource;     // 数据源路径
@@ -56,13 +64,29 @@ private:
     
     double duration;           // 媒体总时长
     double currentPosition;    // 当前播放位置
+    float volume_;             // 音量 (0.0-1.0)
     
-    // 核心组件
+    // 音视频同步相关
+    std::atomic<double> master_clock_;        // 主时钟（秒）
+    std::atomic<double> video_clock_;         // 视频时钟（秒）
+    std::atomic<double> audio_clock_;         // 音频时钟（秒）
+    AVRational video_time_base_;              // 视频时间基
+    AVRational audio_time_base_;              // 音频时间基
+    std::chrono::steady_clock::time_point start_time_; // 播放开始时间
+    bool sync_initialized_;                   // 同步是否已初始化
+    
+    // 核心组件 - 视频
     std::unique_ptr<Demuxer> demuxer;                    // 解复用器
     std::unique_ptr<VideoDecoder> videoDecoder;          // 视频解码器
     std::unique_ptr<VideoRender> videoRender;            // 视频渲染器
-    std::unique_ptr<ThreadSafeQueue<AVPacket*>> packetQueue;  // 数据包队列
+    std::unique_ptr<ThreadSafeQueue<AVPacket*>> videoPacketQueue;  // 视频数据包队列
     std::unique_ptr<ThreadSafeQueue<VideoDecoder::YUVFrame*>> yuvFrameQueue;  // YUV帧队列
+    
+    // 核心组件 - 音频
+    std::unique_ptr<AudioDecoder> audioDecoder;          // 音频解码器
+    std::unique_ptr<AAudioRender> audioRender;           // 音频渲染器
+    std::unique_ptr<ThreadSafeQueue<AVPacket*>> audioPacketQueue;  // 音频数据包队列
+    std::unique_ptr<ThreadSafeQueue<AudioDecoder::PCMFrame*>> pcmFrameQueue;  // PCM帧队列
     
     // 输出文件 (保留但不使用)
     std::ofstream yuvFile;                               // YUV输出文件流
@@ -73,16 +97,26 @@ private:
     int initializePlayer();    // 初始化播放器
     void cleanup();           // 清理资源
     
-    // 回调函数
+    // 视频相关回调函数
     void onVideoPacket(AVPacket* packet);               // 视频包回调
     void onYUVFrame(const VideoDecoder::YUVFrame& frame); // YUV帧回调
     void onRenderComplete(int64_t pts);                 // 渲染完成回调
     
-    // 队列操作
-    bool getPacketFromQueue(AVPacket** packet);         // 从队列获取数据包
-    void putPacketToQueue(AVPacket* packet);            // 向队列添加数据包
+    // 音频相关回调函数
+    void onAudioPacket(AVPacket* packet);               // 音频包回调
+    void onPCMFrame(const AudioDecoder::PCMFrame& frame); // PCM帧回调
+    
+    // 视频队列操作
+    bool getVideoPacketFromQueue(AVPacket** packet);         // 从队列获取视频数据包
+    void putVideoPacketToQueue(AVPacket* packet);            // 向队列添加视频数据包
     bool getYUVFrameFromQueue(VideoRender::YUVFrame** frame);  // 从YUV队列获取帧
     void putYUVFrameToQueue(VideoDecoder::YUVFrame* frame);    // 向YUV队列添加帧
+    
+    // 音频队列操作
+    bool getAudioPacketFromQueue(AVPacket** packet);         // 从队列获取音频数据包
+    void putAudioPacketToQueue(AVPacket* packet);            // 向队列添加音频数据包
+    bool getPCMFrameFromQueue(AudioDecoder::PCMFrame** frame); // 从PCM队列获取帧
+    void putPCMFrameToQueue(AudioDecoder::PCMFrame* frame);   // 向PCM队列添加帧
     
     // 文件操作 (保留但不使用)
     bool initYUVFile();                                 // 初始化YUV输出文件
@@ -92,4 +126,22 @@ private:
     VideoDecoder::YUVFrame* copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame);  // 复制YUV帧
     void freeYUVFrame(VideoDecoder::YUVFrame* frame);   // 释放YUV帧内存
     VideoRender::YUVFrame* convertToRenderFrame(const VideoDecoder::YUVFrame* decoderFrame); // 转换为渲染帧格式
+    
+    // PCM帧转换和清理
+    AudioDecoder::PCMFrame* copyPCMFrame(const AudioDecoder::PCMFrame& srcFrame);  // 复制PCM帧
+    void freePCMFrame(AudioDecoder::PCMFrame* frame);   // 释放PCM帧内存
+    
+    // AAudio回调函数
+    static int audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames);
+    
+    // 音视频同步方法
+    void initializeSync();                       // 初始化同步
+    void resetSync();                           // 重置同步状态
+    double ptsToSeconds(int64_t pts, AVRational time_base); // PTS转换为秒
+    void updateMasterClock();                   // 更新主时钟
+    void updateVideoClock(int64_t pts);         // 更新视频时钟
+    void updateAudioClock(int64_t pts);         // 更新音频时钟
+    double getClockDiff();                      // 获取音视频时间差
+    bool shouldDropVideoFrame(int64_t video_pts); // 是否应该丢弃视频帧
+    void syncAudioToVideo();                    // 音频同步到视频
 };

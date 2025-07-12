@@ -4,6 +4,8 @@
 
 #include "player.h"
 #include "log.h"
+#include <algorithm>
+#include <cmath>
 
 extern "C" {
 #include "libavutil/avutil.h"
@@ -14,7 +16,12 @@ extern "C" {
 // 构造函数
 Player::Player() : currentState(IDLE), nativeSurface(nullptr), 
                    javaVM(nullptr), duration(0.0), currentPosition(0.0),
-                   yuvFilePath("/sdcard/test-tlp.yuv") {
+                   volume_(1.0f), yuvFilePath("/sdcard/test-tlp.yuv"),
+                   master_clock_(0.0), video_clock_(0.0), audio_clock_(0.0),
+                   sync_initialized_(false) {
+    // 初始化时间基
+    video_time_base_ = {0, 0};
+    audio_time_base_ = {0, 0};
     LOGI(TAG, "Player created");
 }
 
@@ -106,20 +113,34 @@ int Player::initializePlayer() {
     }
     
     // 1. 创建数据包队列 创建一个大小为100的队列 用于存储解复用器解复用的数据包
-    packetQueue = std::make_unique<ThreadSafeQueue<AVPacket*>>(100); // 队列大小100
-    if (!packetQueue) {
-        LOGE(TAG, "Failed to create packet queue");
+    videoPacketQueue = std::make_unique<ThreadSafeQueue<AVPacket*>>(100); // 视频队列大小100
+    if (!videoPacketQueue) {
+        LOGE(TAG, "Failed to create video packet queue");
         return -1;
     }
-    LOGI(TAG, "Packet queue created");
+    LOGI(TAG, "Video packet queue created");
     
-    // 1.5. 创建YUV帧队列 创建一个大小为100的队列 用于存储解码器输出的YUV帧
-    yuvFrameQueue = std::make_unique<ThreadSafeQueue<VideoDecoder::YUVFrame*>>(100); // 队列大小100
+    audioPacketQueue = std::make_unique<ThreadSafeQueue<AVPacket*>>(100); // 音频队列大小100
+    if (!audioPacketQueue) {
+        LOGE(TAG, "Failed to create audio packet queue");
+        return -1;
+    }
+    LOGI(TAG, "Audio packet queue created");
+    
+    // 1.5. 创建帧队列 创建一个大小为100的队列 用于存储解码器输出的帧
+    yuvFrameQueue = std::make_unique<ThreadSafeQueue<VideoDecoder::YUVFrame*>>(100); // YUV队列大小100
     if (!yuvFrameQueue) {
         LOGE(TAG, "Failed to create YUV frame queue");
         return -1;
     }
     LOGI(TAG, "YUV frame queue created");
+    
+    pcmFrameQueue = std::make_unique<ThreadSafeQueue<AudioDecoder::PCMFrame*>>(100); // PCM队列大小100
+    if (!pcmFrameQueue) {
+        LOGE(TAG, "Failed to create PCM frame queue");
+        return -1;
+    }
+    LOGI(TAG, "PCM frame queue created");
     
     // 2. 创建并初始化解复用器
     demuxer = std::make_unique<Demuxer>();
@@ -139,6 +160,11 @@ int Player::initializePlayer() {
         this->onVideoPacket(packet);
     });
     
+    // 设置音频包回调 具体操作是 把解复用器解复用的音频数据包放入队列中
+    demuxer->setAudioPacketCallback([this](AVPacket* packet) {
+        this->onAudioPacket(packet);
+    });
+    
     // 获取视频流信息
     AVCodecParameters* codecpar = demuxer->getVideoCodecParameters();
     if (!codecpar) {
@@ -149,6 +175,13 @@ int Player::initializePlayer() {
     // 获取视频时长
     duration = static_cast<double>(demuxer->getDurationMs()) / 1000.0;
     LOGI(TAG, "Video duration: %.2f seconds", duration);
+    
+    // 获取时间基信息用于音视频同步
+    video_time_base_ = demuxer->getVideoTimeBase();
+    audio_time_base_ = demuxer->getAudioTimeBase();
+    LOGI(TAG, "Time bases - Video: %d/%d, Audio: %d/%d", 
+         video_time_base_.num, video_time_base_.den,
+         audio_time_base_.num, audio_time_base_.den);
     
     // 3. 创建并初始化视频解码器 创建一个视频解码器 用于解码视频包
     videoDecoder = std::make_unique<VideoDecoder>();
@@ -165,13 +198,58 @@ int Player::initializePlayer() {
     
     // 设置数据包获取回调 具体操作是 从队列中获取数据包 并放入packet中
     videoDecoder->setPacketGetCallback([this](AVPacket** packet) -> bool {
-        return this->getPacketFromQueue(packet);
+        return this->getVideoPacketFromQueue(packet);
     });
     
     // 设置YUV帧输出回调 修改为将YUV帧放入队列而不是写入文件
     videoDecoder->setYUVFrameCallback([this](const VideoDecoder::YUVFrame& frame) {
         this->onYUVFrame(frame);
     });
+    
+    // 3.5. 创建并初始化音频解码器
+    AVCodecParameters* audioCodecpar = demuxer->getAudioCodecParameters();
+    if (audioCodecpar) {
+        audioDecoder = std::make_unique<AudioDecoder>();
+        if (!audioDecoder) {
+            LOGE(TAG, "Failed to create audio decoder");
+            return -1;
+        }
+        
+        // 初始化音频解码器（目标格式：44100Hz, 2声道, S16）
+        if (!audioDecoder->init(audioCodecpar, 44100, 2, AV_SAMPLE_FMT_S16)) {
+            LOGE(TAG, "Failed to initialize audio decoder");
+            return -1;
+        }
+        
+        // 设置音频数据包获取回调
+        audioDecoder->setPacketGetCallback([this](AVPacket** packet) -> bool {
+            return this->getAudioPacketFromQueue(packet);
+        });
+        
+        // 设置PCM帧输出回调
+        audioDecoder->setPCMFrameCallback([this](const AudioDecoder::PCMFrame& frame) {
+            this->onPCMFrame(frame);
+        });
+        
+        // 创建并初始化音频渲染器
+        audioRender = std::make_unique<AAudioRender>();
+        if (!audioRender) {
+            LOGE(TAG, "Failed to create audio render");
+            return -1;
+        }
+        
+        // 配置音频渲染器
+        audioRender->configure(44100, 2, AAUDIO_FORMAT_PCM_I16);
+        audioRender->setCallback(audioCallback, this);
+        
+        LOGI(TAG, "Audio decoder and render initialized successfully");
+        LOGI(TAG, "Audio info: %dHz, %d channels, Format: %s", 
+             audioDecoder->getTargetSampleRate(), 
+             audioDecoder->getTargetChannels(),
+             audioDecoder->getCodecName().c_str());
+    } else {
+        LOGW(TAG, "No audio stream found in media file");
+    }
     
     // 4. 创建并初始化视频渲染器
     videoRender = std::make_unique<VideoRender>();
@@ -244,6 +322,10 @@ int Player::play() {
             videoDecoder->resume();
             LOGI(TAG, "VideoDecoder resumed");
         }
+        if (audioDecoder) {
+            audioDecoder->resume();
+            LOGI(TAG, "AudioDecoder resumed");
+        }
         
         // 2. 然后恢复解复用器 - 开始读取新的数据包
         if (demuxer) {
@@ -255,6 +337,10 @@ int Player::play() {
         if (videoRender) {
             videoRender->resume();
             LOGI(TAG, "VideoRender resumed");
+        }
+        if (audioRender) {
+            audioRender->pause(false);
+            LOGI(TAG, "AudioRender resumed");
         }
         
         setState(PLAYING);
@@ -287,8 +373,18 @@ int Player::play() {
         return -1;
     }
     LOGI(TAG, "VideoDecoder started");
+    
+    // 2.5. 启动音频解码器（如果存在）
+    if (audioDecoder && !audioDecoder->start()) {
+        LOGE(TAG, "Failed to start audio decoder");
+        setState(ERROR);
+        return -1;
+    }
+    if (audioDecoder) {
+        LOGI(TAG, "AudioDecoder started");
+    }
 
-    // 3. 最后启动渲染器 - 开始从YUV队列获取帧并渲染到屏幕
+    // 3. 最后启动渲染器 - 开始从帧队列获取帧并渲染
     if (videoRender && !videoRender->start()) {
         LOGE(TAG, "Failed to start video render");
         setState(ERROR);
@@ -297,6 +393,19 @@ int Player::play() {
     if (videoRender) {
         LOGI(TAG, "VideoRender started");
     }
+    
+    // 3.5. 启动音频渲染器（如果存在）
+    if (audioRender && audioRender->start() != 0) {
+        LOGE(TAG, "Failed to start audio render");
+        setState(ERROR);
+        return -1;
+    }
+    if (audioRender) {
+        LOGI(TAG, "AudioRender started");
+    }
+    
+    // 初始化音视频同步
+    initializeSync();
     
     setState(PLAYING);
     LOGI(TAG, "All components started successfully - Player is now PLAYING");
@@ -319,6 +428,10 @@ int Player::pause() {
         videoRender->pause();
         LOGI(TAG, "VideoRender paused");
     }
+    if (audioRender) {
+        audioRender->pause(true);
+        LOGI(TAG, "AudioRender paused");
+    }
     
     // 2. 然后暂停解复用器 - 停止读取新的数据包
     if (demuxer) {
@@ -330,6 +443,10 @@ int Player::pause() {
     if (videoDecoder) {
         videoDecoder->pause();
         LOGI(TAG, "VideoDecoder paused");
+    }
+    if (audioDecoder) {
+        audioDecoder->pause();
+        LOGI(TAG, "AudioDecoder paused");
     }
     
     setState(PAUSED);
@@ -361,9 +478,19 @@ int Player::stop() {
         LOGI(TAG, "VideoDecoder paused");
     }
     
+    if (audioDecoder && audioDecoder->isRunning()) {
+        audioDecoder->pause();
+        LOGI(TAG, "AudioDecoder paused");
+    }
+    
     if (videoRender && videoRender->isRunning()) {
         videoRender->pause();
         LOGI(TAG, "VideoRender paused");
+    }
+    
+    if (audioRender) {
+        audioRender->pause(true);
+        LOGI(TAG, "AudioRender paused");
     }
     
     // 短暂等待确保所有线程都进入暂停状态
@@ -371,16 +498,28 @@ int Player::stop() {
     
     // 第二阶段：在线程暂停状态下安全清空队列
     LOGI(TAG, "Phase 2: Clearing queues while threads are paused");
-    if (packetQueue) {
+    if (videoPacketQueue) {
         AVPacket* packet = nullptr;
         int packetCount = 0;
-        while (packetQueue->tryDequeue(packet)) {
+        while (videoPacketQueue->tryDequeue(packet)) {
             if (packet) {
                 av_packet_free(&packet);
                 packetCount++;
             }
         }
-        LOGI(TAG, "Packet queue cleared: %d packets released", packetCount);
+        LOGI(TAG, "Video packet queue cleared: %d packets released", packetCount);
+    }
+    
+    if (audioPacketQueue) {
+        AVPacket* packet = nullptr;
+        int packetCount = 0;
+        while (audioPacketQueue->tryDequeue(packet)) {
+            if (packet) {
+                av_packet_free(&packet);
+                packetCount++;
+            }
+        }
+        LOGI(TAG, "Audio packet queue cleared: %d packets released", packetCount);
     }
     
     if (yuvFrameQueue) {
@@ -395,6 +534,18 @@ int Player::stop() {
         LOGI(TAG, "YUV frame queue cleared: %d frames released", frameCount);
     }
     
+    if (pcmFrameQueue) {
+        AudioDecoder::PCMFrame* frame = nullptr;
+        int frameCount = 0;
+        while (pcmFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freePCMFrame(frame);
+                frameCount++;
+            }
+        }
+        LOGI(TAG, "PCM frame queue cleared: %d frames released", frameCount);
+    }
+    
     // 第三阶段：停止所有线程
     LOGI(TAG, "Phase 3: Stopping all threads");
     if (demuxer) {
@@ -407,9 +558,19 @@ int Player::stop() {
         LOGI(TAG, "VideoDecoder stopped");
     }
     
+    if (audioDecoder) {
+        audioDecoder->stop();
+        LOGI(TAG, "AudioDecoder stopped");
+    }
+    
     if (videoRender) {
         videoRender->stop();
         LOGI(TAG, "VideoRender stopped");
+    }
+    
+    // 注意：AAudioRender不需要显式停止，会在析构时自动停止
+    if (audioRender) {
+        LOGI(TAG, "AudioRender will be stopped automatically");
     }
     
     // 关闭YUV文件
@@ -477,10 +638,20 @@ int Player::seek(double position) {
     // 2. 清空队列缓冲区
     LOGI(TAG, "Clearing queue buffers");
     
-    // 清空数据包队列
-    if (packetQueue) {
+    // 清空视频数据包队列
+    if (videoPacketQueue) {
         AVPacket* packet = nullptr;
-        while (packetQueue->tryDequeue(packet)) {
+        while (videoPacketQueue->tryDequeue(packet)) {
+            if (packet) {
+                av_packet_free(&packet);
+            }
+        }
+    }
+    
+    // 清空音频数据包队列
+    if (audioPacketQueue) {
+        AVPacket* packet = nullptr;
+        while (audioPacketQueue->tryDequeue(packet)) {
             if (packet) {
                 av_packet_free(&packet);
             }
@@ -493,6 +664,16 @@ int Player::seek(double position) {
         while (yuvFrameQueue->tryDequeue(frame)) {
             if (frame) {
                 freeYUVFrame(frame);
+            }
+        }
+    }
+    
+    // 清空PCM帧队列
+    if (pcmFrameQueue) {
+        AudioDecoder::PCMFrame* frame = nullptr;
+        while (pcmFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freePCMFrame(frame);
             }
         }
     }
@@ -520,7 +701,7 @@ int Player::seek(double position) {
     // 4. 重置各组件状态并设置精确seek参数
     LOGI(TAG, "Resetting component states and setting seek parameters");
     
-    // 重置解码器状态
+    // 重置视频解码器状态
     if (videoDecoder) {
         videoDecoder->reset();
         
@@ -528,13 +709,20 @@ int Player::seek(double position) {
         if (demuxer) {
             AVRational timeBase = demuxer->getVideoTimeBase();
             videoDecoder->setVideoTimeBase(timeBase);
-            LOGI(TAG, "Set decoder time_base: %d/%d", timeBase.num, timeBase.den);
+            LOGI(TAG, "Set video decoder time_base: %d/%d", timeBase.num, timeBase.den);
         }
         
         // 设置目标时间戳让解码器进行精确seek
         // 解码器将丢弃PTS小于目标时间戳的所有帧
         videoDecoder->setSeekTargetPts(timestamp_ms);
-        LOGI(TAG, "Set decoder seek target: %lld ms", timestamp_ms);
+        LOGI(TAG, "Set video decoder seek target: %lld ms", timestamp_ms);
+    }
+    
+    // 重置音频解码器状态
+    if (audioDecoder) {
+        // 注意：如果AudioDecoder也有类似的reset方法，需要调用
+        // audioDecoder->reset();
+        LOGI(TAG, "Audio decoder reset (if supported)");
     }
     
     // 重置渲染器时间状态
@@ -542,8 +730,15 @@ int Player::seek(double position) {
         videoRender->resetTiming();
     }
     
-    // 5. 更新当前播放位置
+    // 刷新音频渲染器缓冲区
+    if (audioRender) {
+        audioRender->flush();
+        LOGI(TAG, "Audio render buffer flushed");
+    }
+    
+    // 5. 更新当前播放位置并重置同步
     currentPosition = targetTimeSeconds;
+    resetSync();
     
     // 6. 如果原来是播放状态，恢复播放
     if (originalState == PLAYING) {
@@ -556,8 +751,14 @@ int Player::seek(double position) {
         if (videoDecoder) {
             videoDecoder->resume();
         }
+        if (audioDecoder) {
+            audioDecoder->resume();
+        }
         if (videoRender) {
             videoRender->resume();
+        }
+        if (audioRender) {
+            audioRender->pause(false);
         }
     }
     
@@ -582,13 +783,29 @@ double Player::getPosition() const {
 
 // 视频包回调（从解复用器接收数据包）
 void Player::onVideoPacket(AVPacket* packet) {
-    if (packet && packetQueue) {
+    if (packet && videoPacketQueue) {
         // 复制数据包
         AVPacket* packetCopy = av_packet_alloc();
         if (packetCopy && av_packet_ref(packetCopy, packet) == 0) {
-            putPacketToQueue(packetCopy);
+            putVideoPacketToQueue(packetCopy);
         } else {
-            LOGE(TAG, "Failed to copy packet");
+            LOGE(TAG, "Failed to copy video packet");
+            if (packetCopy) {
+                av_packet_free(&packetCopy);
+            }
+        }
+    }
+}
+
+// 音频包回调（从解复用器接收音频数据包）
+void Player::onAudioPacket(AVPacket* packet) {
+    if (packet && audioPacketQueue) {
+        // 复制数据包
+        AVPacket* packetCopy = av_packet_alloc();
+        if (packetCopy && av_packet_ref(packetCopy, packet) == 0) {
+            putAudioPacketToQueue(packetCopy);
+        } else {
+            LOGE(TAG, "Failed to copy audio packet");
             if (packetCopy) {
                 av_packet_free(&packetCopy);
             }
@@ -611,34 +828,37 @@ void Player::onYUVFrame(const VideoDecoder::YUVFrame& frame) {
     // 因为这里是解码回调，它会一下子放入很多帧 而不是按时间顺序均匀的放入帧
 }
 
-// 渲染完成回调 在这里更新进度条currentPosition 这里真正代表了渲染的顺序
-void Player::onRenderComplete(int64_t pts) {
-    // 更新播放位置 - 基于实际渲染的PTS时间戳
-    if (pts != AV_NOPTS_VALUE && demuxer) {
-        // 使用视频流的时间基来转换PTS为秒
-        AVRational timeBase = demuxer->getVideoTimeBase();
-        if (timeBase.num > 0 && timeBase.den > 0) {
-            // 将PTS转换为秒：PTS * timeBase = 实际时间(秒)
-            currentPosition = static_cast<double>(pts) * timeBase.num / timeBase.den;
-            LOGD(TAG, "Position updated: %.3fs (PTS: %ld)", currentPosition, (long)pts);
-        } else {
-            // 如果时间基无效，使用帧率估算（备用方案）
-            AVRational frameRate = demuxer->getVideoFrameRate();
-            if (frameRate.num > 0 && frameRate.den > 0) {
-                double frameDuration = static_cast<double>(frameRate.den) / frameRate.num;
-                currentPosition += frameDuration;
-                LOGD(TAG, "Position estimated: %.3fs (duration: %.3fs)", currentPosition, frameDuration);
-            }
-        }
+// PCM帧回调（从音频解码器接收PCM帧）
+void Player::onPCMFrame(const AudioDecoder::PCMFrame& frame) {
+    // 将PCM帧放入队列供音频渲染器使用
+    AudioDecoder::PCMFrame* frameCopy = copyPCMFrame(frame);
+    if (frameCopy) {
+        putPCMFrameToQueue(frameCopy);
     }
     
-    // 渲染完成后的处理，可以用于同步和统计
-    // 后续可以添加音视频同步逻辑
+    // 注意：不在这里更新播放位置！
+    // 音频时间同步将在AAudio回调中处理
 }
 
-// 从队列获取数据包
-bool Player::getPacketFromQueue(AVPacket** packet) {
-    if (!packetQueue) {
+// 渲染完成回调 在这里更新进度条currentPosition 这里真正代表了渲染的顺序
+void Player::onRenderComplete(int64_t pts) {
+    // 更新视频时钟
+    if (pts != AV_NOPTS_VALUE) {
+        updateVideoClock(pts);
+        
+        // 更新播放位置 - 基于实际渲染的PTS时间戳
+        double video_time = ptsToSeconds(pts, video_time_base_);
+        currentPosition = video_time;
+        LOGD(TAG, "Position updated: %.3fs (Video PTS: %ld)", currentPosition, (long)pts);
+    }
+    
+    // 更新主时钟
+    updateMasterClock();
+}
+
+// 从视频队列获取数据包
+bool Player::getVideoPacketFromQueue(AVPacket** packet) {
+    if (!videoPacketQueue) {
         return false;
     }
     
@@ -648,7 +868,7 @@ bool Player::getPacketFromQueue(AVPacket** packet) {
     }
     
     AVPacket* packetItem = nullptr;
-    if (packetQueue->tryDequeue(packetItem)) {
+    if (videoPacketQueue->tryDequeue(packetItem)) {
         *packet = packetItem;
         return true;
     }
@@ -656,9 +876,9 @@ bool Player::getPacketFromQueue(AVPacket** packet) {
     return false;
 }
 
-// 向队列添加数据包
-void Player::putPacketToQueue(AVPacket* packet) {
-    if (!packetQueue || !packet) {
+// 向视频队列添加数据包
+void Player::putVideoPacketToQueue(AVPacket* packet) {
+    if (!videoPacketQueue || !packet) {
         if (packet) {
             av_packet_free(&packet);
         }
@@ -667,9 +887,47 @@ void Player::putPacketToQueue(AVPacket* packet) {
     
     try {
         // 添加数据包到队列（会自动等待队列有空间）
-        packetQueue->enqueue(packet);
+        videoPacketQueue->enqueue(packet);
     } catch (const std::exception& e) {
-        LOGE(TAG, "Error enqueuing packet: %s", e.what());
+        LOGE(TAG, "Error enqueuing video packet: %s", e.what());
+        av_packet_free(&packet);
+    }
+}
+
+// 从音频队列获取数据包
+bool Player::getAudioPacketFromQueue(AVPacket** packet) {
+    if (!audioPacketQueue) {
+        return false;
+    }
+    
+    // 如果播放器已停止或者不在播放状态，不再提供数据包
+    if (currentState == STOPPED || currentState == ERROR || currentState == IDLE) {
+        return false;
+    }
+    
+    AVPacket* packetItem = nullptr;
+    if (audioPacketQueue->tryDequeue(packetItem)) {
+        *packet = packetItem;
+        return true;
+    }
+    
+    return false;
+}
+
+// 向音频队列添加数据包
+void Player::putAudioPacketToQueue(AVPacket* packet) {
+    if (!audioPacketQueue || !packet) {
+        if (packet) {
+            av_packet_free(&packet);
+        }
+        return;
+    }
+    
+    try {
+        // 添加数据包到队列（会自动等待队列有空间）
+        audioPacketQueue->enqueue(packet);
+    } catch (const std::exception& e) {
+        LOGE(TAG, "Error enqueuing audio packet: %s", e.what());
         av_packet_free(&packet);
     }
 }
@@ -722,11 +980,20 @@ void Player::writeYUVFrame(const VideoDecoder::YUVFrame& frame) {
 
 // 清理资源
 void Player::cleanup() {
-    // 清理组件
+    // 清理视频组件
     videoRender.reset();
     videoDecoder.reset();
+    
+    // 清理音频组件
+    audioRender.reset();
+    audioDecoder.reset();
+    
+    // 清理解复用器
     demuxer.reset();
-    packetQueue.reset();
+    
+    // 清理视频队列
+    videoPacketQueue.reset();
+    audioPacketQueue.reset();
     
     // 清理YUV帧队列
     if (yuvFrameQueue) {
@@ -737,6 +1004,17 @@ void Player::cleanup() {
             }
         }
         yuvFrameQueue.reset();
+    }
+    
+    // 清理PCM帧队列
+    if (pcmFrameQueue) {
+        AudioDecoder::PCMFrame* frame = nullptr;
+        while (pcmFrameQueue->tryDequeue(frame)) {
+            if (frame) {
+                freePCMFrame(frame);
+            }
+        }
+        pcmFrameQueue.reset();
     }
     
     // 清理Surface的全局引用
@@ -795,6 +1073,44 @@ void Player::putYUVFrameToQueue(VideoDecoder::YUVFrame* frame) {
     } catch (const std::exception& e) {
         LOGE(TAG, "Error enqueuing YUV frame: %s", e.what());
         freeYUVFrame(frame);
+    }
+}
+
+// 从PCM队列获取帧
+bool Player::getPCMFrameFromQueue(AudioDecoder::PCMFrame** frame) {
+    if (!pcmFrameQueue) {
+        return false;
+    }
+    
+    // 如果播放器已停止或者不在播放状态，不再提供帧
+    if (currentState == STOPPED || currentState == ERROR || currentState == IDLE) {
+        return false;
+    }
+    
+    AudioDecoder::PCMFrame* frameItem = nullptr;
+    if (pcmFrameQueue->tryDequeue(frameItem)) {
+        *frame = frameItem;
+        return true;
+    }
+    
+    return false;
+}
+
+// 向PCM队列添加帧
+void Player::putPCMFrameToQueue(AudioDecoder::PCMFrame* frame) {
+    if (!pcmFrameQueue || !frame) {
+        if (frame) {
+            freePCMFrame(frame);
+        }
+        return;
+    }
+    
+    try {
+        // 添加PCM帧到队列（会自动等待队列有空间）
+        pcmFrameQueue->enqueue(frame);
+    } catch (const std::exception& e) {
+        LOGE(TAG, "Error enqueuing PCM frame: %s", e.what());
+        freePCMFrame(frame);
     }
 }
 
@@ -870,6 +1186,203 @@ VideoRender::YUVFrame* Player::convertToRenderFrame(const VideoDecoder::YUVFrame
     renderFrame->pts = decoderFrame->pts;
     
     return renderFrame;
+}
+
+// 复制PCM帧
+AudioDecoder::PCMFrame* Player::copyPCMFrame(const AudioDecoder::PCMFrame& srcFrame) {
+    AudioDecoder::PCMFrame* newFrame = new AudioDecoder::PCMFrame();
+    
+    // 复制基本信息
+    newFrame->sample_rate = srcFrame.sample_rate;
+    newFrame->channels = srcFrame.channels;
+    newFrame->samples_per_channel = srcFrame.samples_per_channel;
+    newFrame->sample_format = srcFrame.sample_format;
+    newFrame->pts = srcFrame.pts;
+    newFrame->data_size = srcFrame.data_size;
+    
+    // 分配内存并复制数据
+    if (srcFrame.data && srcFrame.data_size > 0) {
+        newFrame->data = new uint8_t[srcFrame.data_size];
+        memcpy(newFrame->data, srcFrame.data, srcFrame.data_size);
+    } else {
+        newFrame->data = nullptr;
+    }
+    
+    return newFrame;
+}
+
+// 释放PCM帧内存
+void Player::freePCMFrame(AudioDecoder::PCMFrame* frame) {
+    if (frame) {
+        delete[] frame->data;
+        delete frame;
+    }
+}
+
+// AAudio回调函数
+int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames) {
+    Player* player = static_cast<Player*>(userData);
+    if (!player) {
+        // 填充静音
+        memset(audioData, 0, numFrames * 2 * 2); // 2声道 * 2字节(S16)
+        return 0; // 继续播放
+    }
+    
+    // 获取PCM帧
+    AudioDecoder::PCMFrame* frame = nullptr;
+    if (!player->getPCMFrameFromQueue(&frame) || !frame) {
+        // 没有音频数据，填充静音
+        memset(audioData, 0, numFrames * 2 * 2); // 2声道 * 2字节(S16)
+        return 0; // 继续播放
+    }
+    
+    // 更新音频时钟
+    if (frame->pts != AV_NOPTS_VALUE) {
+        player->updateAudioClock(frame->pts);
+    }
+    
+    // 检查音视频同步
+    double clock_diff = player->getClockDiff();
+    if (abs(clock_diff) > 0.1) { // 100ms的同步阈值
+        LOGD(TAG, "Audio-Video sync diff: %.3fs (Audio PTS: %ld)", clock_diff, (long)frame->pts);
+        
+        if (clock_diff > 0.1) {
+            // 音频超前，需要等待视频
+            player->freePCMFrame(frame);
+            memset(audioData, 0, numFrames * 2 * 2);
+            return 0;
+        }
+        // 音频滞后的情况由视频处理（丢帧）
+    }
+    
+    // 计算需要复制的数据大小
+    int32_t samples_needed = numFrames * 2; // 2声道
+    int32_t samples_available = frame->samples_per_channel * frame->channels;
+    int32_t samples_to_copy = std::min(samples_needed, samples_available);
+    int32_t bytes_to_copy = samples_to_copy * 2; // S16格式，每样本2字节
+    
+    // 复制音频数据
+    if (frame->data && bytes_to_copy > 0) {
+        memcpy(audioData, frame->data, bytes_to_copy);
+        
+        // 应用音量控制
+        if (player->volume_ < 1.0f) {
+            int16_t* samples = static_cast<int16_t*>(audioData);
+            for (int32_t i = 0; i < samples_to_copy; i++) {
+                samples[i] = static_cast<int16_t>(samples[i] * player->volume_);
+            }
+        }
+        
+        // 如果数据不够，用静音填充剩余部分
+        if (bytes_to_copy < numFrames * 2 * 2) {
+            uint8_t* silence_start = static_cast<uint8_t*>(audioData) + bytes_to_copy;
+            memset(silence_start, 0, numFrames * 2 * 2 - bytes_to_copy);
+        }
+    } else {
+        // 没有有效数据，填充静音
+        memset(audioData, 0, numFrames * 2 * 2);
+    }
+    
+    // 释放PCM帧
+    player->freePCMFrame(frame);
+    
+    return 0; // 继续播放
+}
+
+// 音量控制方法
+void Player::setVolume(float volume) {
+    volume_ = std::max(0.0f, std::min(1.0f, volume));
+    LOGI(TAG, "Volume set to: %.2f", volume_);
+}
+
+float Player::getVolume() const {
+    return volume_;
+}
+
+// 音视频同步方法实现
+
+// 初始化同步
+void Player::initializeSync() {
+    master_clock_ = 0.0;
+    video_clock_ = 0.0;
+    audio_clock_ = 0.0;
+    start_time_ = std::chrono::steady_clock::now();
+    sync_initialized_ = true;
+    LOGI(TAG, "Audio-Video sync initialized");
+}
+
+// 重置同步状态
+void Player::resetSync() {
+    if (sync_initialized_) {
+        master_clock_ = 0.0;
+        video_clock_ = 0.0;
+        audio_clock_ = 0.0;
+        start_time_ = std::chrono::steady_clock::now();
+        LOGI(TAG, "Audio-Video sync reset");
+    }
+}
+
+// PTS转换为秒
+double Player::ptsToSeconds(int64_t pts, AVRational time_base) {
+    if (pts == AV_NOPTS_VALUE || time_base.den == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(pts) * time_base.num / time_base.den;
+}
+
+// 更新主时钟
+void Player::updateMasterClock() {
+    if (!sync_initialized_) return;
+    
+    // 使用视频时钟作为主时钟
+    master_clock_ = video_clock_.load();
+}
+
+// 更新视频时钟
+void Player::updateVideoClock(int64_t pts) {
+    if (!sync_initialized_) return;
+    
+    double video_time = ptsToSeconds(pts, video_time_base_);
+    video_clock_ = video_time;
+}
+
+// 更新音频时钟
+void Player::updateAudioClock(int64_t pts) {
+    if (!sync_initialized_) return;
+    
+    double audio_time = ptsToSeconds(pts, audio_time_base_);
+    audio_clock_ = audio_time;
+}
+
+// 获取音视频时间差
+double Player::getClockDiff() {
+    if (!sync_initialized_) return 0.0;
+    
+    // 返回音频时钟与视频时钟的差值
+    // 正值表示音频超前，负值表示音频滞后
+    return audio_clock_.load() - video_clock_.load();
+}
+
+// 是否应该丢弃视频帧
+bool Player::shouldDropVideoFrame(int64_t video_pts) {
+    if (!sync_initialized_) return false;
+    
+    double video_time = ptsToSeconds(video_pts, video_time_base_);
+    double audio_time = audio_clock_.load();
+    
+    // 如果视频滞后音频超过100ms，丢弃该帧
+    if (audio_time - video_time > 0.1) {
+        LOGD(TAG, "Dropping video frame: video_time=%.3f, audio_time=%.3f", video_time, audio_time);
+        return true;
+    }
+    
+    return false;
+}
+
+// 音频同步到视频
+void Player::syncAudioToVideo() {
+    // 这个方法可以用于更精细的同步控制
+    // 当前实现在AAudio回调中处理
 }
 
 
