@@ -5,8 +5,9 @@
 #### 演示视频
 
 <video src="Readme.assets/Screenrecording_20250712_170055.mp4"></video>
+[Screenrecording_20250712_175548.mp4](Readme.assets/Screenrecording_20250712_175548.mp4)
 
-如果看不到视频，视频文件在`Readme.assets/Screenrecording_20250712_170055.mp4`中
+如果看不到视频，视频文件在`Readme.assets/Screenrecording_20250712_170055.mp4`和`Readme.assets/Screenrecording_20250712_175548.mp4`中,两个视频分别演示了单个视频播放和自选多个视频播放的效果。
 
 
 
