@@ -195,6 +195,18 @@ public:
      */
     bool isWatermarkEnabled() const;
 
+    /**
+     * 设置播放速度
+     * @param speed 播放速度 (0.25-4.0)
+     */
+    void setPlaybackSpeed(float speed);
+
+    /**
+     * 获取播放速度
+     * @return 当前播放速度
+     */
+    float getPlaybackSpeed() const;
+
 
 
 private:
@@ -355,7 +367,9 @@ private:
     std::chrono::steady_clock::time_point start_time_; // 播放开始时间
     std::atomic<int64_t> last_frame_pts_;           // 上一帧的PTS
     std::atomic<bool> timing_initialized_;          // 时间同步是否已初始化
-    double frame_duration_ms_;                      // 帧间时长（毫秒）
+    double frame_duration_ms_;                      // 当前帧间时长（毫秒，已考虑速度）
+    double base_frame_duration_ms_;                 // 原始帧间时长（毫秒，不考虑速度）
+    std::atomic<float> playback_speed_;             // 播放速度 (0.25-4.0)
 
     // 线程控制
     std::unique_ptr<std::thread> render_thread_;    // 渲染线程

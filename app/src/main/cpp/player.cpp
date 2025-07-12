@@ -16,7 +16,7 @@ extern "C" {
 // 构造函数
 Player::Player() : currentState(IDLE), nativeSurface(nullptr), 
                    javaVM(nullptr), duration(0.0), currentPosition(0.0),
-                   volume_(1.0f), yuvFilePath("/sdcard/test-tlp.yuv"),
+                   volume_(1.0f), playback_speed_(1.0f), yuvFilePath("/sdcard/test-tlp.yuv"),
                    master_clock_(0.0), video_clock_(0.0), audio_clock_(0.0),
                    sync_initialized_(false), audio_delay_compensation_(0.0), 
                    audio_playback_position_(0.0), preferred_audio_sample_rate_(0),
@@ -92,6 +92,10 @@ int Player::setSurface(JNIEnv* env, jobject surface) {
             LOGI(TAG, "Video timing set after surface - time_base: %d/%d, frame_rate: %d/%d", 
                  timeBase.num, timeBase.den, frameRate.num, frameRate.den);
         }
+        
+        // 设置初始播放速度
+        videoRender->setPlaybackSpeed(playback_speed_.load());
+        LOGI(TAG, "Initial video playback speed set after surface: %.2fx", playback_speed_.load());
         
         // 设置回调
         videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
@@ -315,6 +319,10 @@ int Player::initializePlayer() {
             videoRender->setVideoTiming(timeBase, frameRate);
             LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d", 
                  timeBase.num, timeBase.den, frameRate.num, frameRate.den);
+            
+            // 设置初始播放速度
+            videoRender->setPlaybackSpeed(playback_speed_.load());
+            LOGI(TAG, "Initial video playback speed set to: %.2fx", playback_speed_.load());
             
             // 设置YUV帧获取回调 从YUV队列中获取帧进行渲染
             videoRender->setYUVFrameGetCallback([this](VideoRender::YUVFrame** frame) -> bool {
@@ -1328,8 +1336,65 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
     // 音频不再调整播放速度，按标准速度播放
     size_t adjusted_bytes = bytes_needed;
     
-    // 从环形缓冲区读取音频数据
-    size_t bytes_read = player->readPCMDataFromBuffer(audioData, adjusted_bytes);
+    // 获取播放速度并进行音频倍速处理
+    float playback_speed = player->playback_speed_.load();
+    size_t bytes_read = 0;  // 声明bytes_read变量
+    
+    if (playback_speed == 1.0f) {
+        // 正常速度，直接读取
+        bytes_read = player->readPCMDataFromBuffer(audioData, bytes_needed);
+    } else {
+        // 倍速播放，需要进行音频处理
+        size_t source_bytes_needed = static_cast<size_t>(bytes_needed * playback_speed);
+        
+        // 创建临时缓冲区用于存储原始音频数据
+        uint8_t* temp_buffer = new uint8_t[source_bytes_needed];
+        size_t temp_bytes_read = player->readPCMDataFromBuffer(temp_buffer, source_bytes_needed);
+        
+        if (temp_bytes_read > 0) {
+            // 进行简单的音频重采样（线性插值）
+            int16_t* source_samples = reinterpret_cast<int16_t*>(temp_buffer);
+            int16_t* output_samples = reinterpret_cast<int16_t*>(audioData);
+            
+            int source_frame_count = temp_bytes_read / (channels * 2); // S16格式，每帧包含所有声道
+            int output_frame_count = bytes_needed / (channels * 2);
+            
+            // 线性插值重采样（按帧处理，保持声道同步）
+            for (int i = 0; i < output_frame_count; i++) {
+                float source_index = i * playback_speed;
+                int index1 = static_cast<int>(source_index);
+                int index2 = index1 + 1;
+                
+                // 为每个声道进行插值
+                for (int ch = 0; ch < channels; ch++) {
+                    if (index2 < source_frame_count) {
+                        float fraction = source_index - index1;
+                        int sample1_idx = index1 * channels + ch;
+                        int sample2_idx = index2 * channels + ch;
+                        int output_idx = i * channels + ch;
+                        
+                        output_samples[output_idx] = static_cast<int16_t>(
+                            source_samples[sample1_idx] * (1.0f - fraction) + 
+                            source_samples[sample2_idx] * fraction
+                        );
+                    } else if (index1 < source_frame_count) {
+                        int sample_idx = index1 * channels + ch;
+                        int output_idx = i * channels + ch;
+                        output_samples[output_idx] = source_samples[sample_idx];
+                    } else {
+                        int output_idx = i * channels + ch;
+                        output_samples[output_idx] = 0;
+                    }
+                }
+            }
+            
+            bytes_read = bytes_needed;
+        } else {
+            bytes_read = 0;
+        }
+        
+        delete[] temp_buffer;
+    }
     
     // 定期输出同步信息
     static int sync_log_counter = 0;
@@ -1375,7 +1440,7 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
         memset(silence_start, 0, bytes_needed - bytes_read);
     }
     
-    // 精确更新音频播放位置
+    // 精确更新音频播放位置（考虑播放速度）
     if (bytes_read > 0) {
         int sample_rate = player->audioDecoder ? player->audioDecoder->getTargetSampleRate() : 44100;
         
@@ -1383,11 +1448,22 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
         double frames_played = static_cast<double>(bytes_read) / (channels * 2);
         double time_increment = frames_played / static_cast<double>(sample_rate);
         
+        // 应用播放速度：倍速播放时，时间推进也要相应加快
+        float playback_speed = player->playback_speed_.load();
+        double adjusted_time_increment = time_increment * playback_speed;
+        
         // 更新音频播放位置（音频为基准时钟）
-        player->audio_playback_position_ = player->audio_playback_position_.load() + time_increment;
+        player->audio_playback_position_ = player->audio_playback_position_.load() + adjusted_time_increment;
         
         // 同时更新音频时钟，作为主时钟
         player->updateAudioClockFromPlayback(player->audio_playback_position_.load());
+        
+        // 定期输出倍速信息
+        static int speed_log_counter = 0;
+        if (++speed_log_counter % 300 == 0) {  // 每300次回调输出一次
+            LOGD(TAG, "Audio playback speed: %.2fx, time increment: %.3fs -> %.3fs", 
+                 playback_speed, time_increment, adjusted_time_increment);
+        }
     }
     
     return 0; // 继续播放
@@ -1648,6 +1724,36 @@ bool Player::isWatermarkEnabled() const {
     }
     
     return videoRender->isWatermarkEnabled();
+}
+
+// 播放速度控制方法实现
+
+// 设置播放速度
+int Player::setSpeed(float speed) {
+    // 限制播放速度范围在0.25x到4.0x之间
+    if (speed < 0.25f || speed > 4.0f) {
+        LOGE(TAG, "Invalid playback speed: %.2f (must be between 0.25 and 4.0)", speed);
+        return -1;
+    }
+    
+    LOGI(TAG, "Setting playback speed to: %.2fx", speed);
+    
+    // 更新播放速度
+    playback_speed_ = speed;
+    
+    // 如果视频渲染器已经创建，更新其播放速度
+    if (videoRender) {
+        videoRender->setPlaybackSpeed(speed);
+        LOGI(TAG, "Updated video render playback speed to: %.2fx", speed);
+    }
+    
+    LOGI(TAG, "Playback speed set successfully to: %.2fx", speed);
+    return 0;
+}
+
+// 获取当前播放速度
+float Player::getSpeed() const {
+    return playback_speed_.load();
 }
 
 

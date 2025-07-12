@@ -93,6 +93,8 @@ VideoRender::VideoRender()
     , last_frame_pts_(0)
     , timing_initialized_(false)
     , frame_duration_ms_(40.0) // 默认25fps = 40ms/帧
+    , base_frame_duration_ms_(40.0) // 默认25fps = 40ms/帧
+    , playback_speed_(1.0f)
     , native_window_(nullptr)
     , surface_ref_(nullptr)
     , java_vm_(nullptr)
@@ -319,15 +321,20 @@ void VideoRender::setVideoTiming(AVRational time_base, AVRational frame_rate) {
     video_time_base_ = time_base;
     video_frame_rate_ = frame_rate;
     
-    // 计算帧间时长（毫秒）
+    // 计算原始帧间时长（毫秒）
     if (frame_rate.num > 0 && frame_rate.den > 0) {
-        frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
+        base_frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
     } else {
-        frame_duration_ms_ = 40.0; // 默认25fps
+        base_frame_duration_ms_ = 40.0; // 默认25fps
     }
     
-    LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d, frame_duration: %.2fms", 
-         time_base.num, time_base.den, frame_rate.num, frame_rate.den, frame_duration_ms_);
+    // 根据当前播放速度计算实际帧间时长
+    float current_speed = playback_speed_.load();
+    frame_duration_ms_ = base_frame_duration_ms_ / current_speed;
+    
+    LOGI(TAG, "Video timing set - time_base: %d/%d, frame_rate: %d/%d, base_duration: %.2fms, current_duration: %.2fms (speed: %.2fx)", 
+         time_base.num, time_base.den, frame_rate.num, frame_rate.den, 
+         base_frame_duration_ms_, frame_duration_ms_, current_speed);
 }
 
 // 重置渲染状态（用于seek操作）
@@ -1217,6 +1224,31 @@ void VideoRender::cleanupWatermark() {
     watermark_path_.clear();
     
     LOGI(TAG, "Watermark resources cleaned up");
+}
+
+// 播放速度控制方法实现
+
+// 设置播放速度
+void VideoRender::setPlaybackSpeed(float speed) {
+    if (speed < 0.25f || speed > 4.0f) {
+        LOGW(TAG, "Invalid playback speed: %.2f, clamping to valid range", speed);
+        speed = std::max(0.25f, std::min(4.0f, speed));
+    }
+    
+    LOGI(TAG, "Setting video playback speed to: %.2fx", speed);
+    playback_speed_ = speed;
+    
+    // 基于原始帧间时长重新计算当前帧间时长
+    double adjusted_frame_duration = base_frame_duration_ms_ / speed;
+    frame_duration_ms_ = adjusted_frame_duration;
+    
+    LOGI(TAG, "Adjusted frame duration from base %.2fms to %.2fms (speed: %.2fx)", 
+         base_frame_duration_ms_, frame_duration_ms_, speed);
+}
+
+// 获取播放速度
+float VideoRender::getPlaybackSpeed() const {
+    return playback_speed_.load();
 }
 
 

@@ -6,11 +6,15 @@
 
 <video src="Readme.assets/Screenrecording_20250712_170055.mp4"></video>
 [Screenrecording_20250712_175548.mp4](Readme.assets/Screenrecording_20250712_175548.mp4)
-
-如果看不到视频，视频文件在`Readme.assets/Screenrecording_20250712_170055.mp4`和`Readme.assets/Screenrecording_20250712_175548.mp4`中,两个视频分别演示了单个视频播放和自选多个视频播放的效果。
-
+[Screenrecording_20250712_194057.mp4](Readme.assets/Screenrecording_20250712_194057.mp4)
 
 
+如果看不到视频，视频文件在`Readme.assets/Screenrecording_20250712_170055.mp4`、`Readme.assets/Screenrecording_20250712_175548.mp4`、`Readme.assets/Screenrecording_20250712_194057.mp4`中。
+
+其中：
+* `Readme.assets/Screenrecording_20250712_170055.mp4`演示了单个视频的效果。
+* `Readme.assets/Screenrecording_20250712_175548.mp4`演示了多个视频的效果。
+* `Readme.assets/Screenrecording_20250712_194057.mp4`演示了视频倍速播放的效果。
 
 
 #### 整体架构
@@ -438,6 +442,221 @@ int Player::seek(double position) {
 - **性能优化**：最小化丢帧数量，快速退出seek模式
 
 #### 倍速播放的实现
+
+##### 核心设计思路
+
+实现真正的音视频倍速播放，支持0.25x到4.0x的速度范围，通过**音频重采样+视频帧间隔调整+音视频同步**确保播放质量。
+
+##### 实现架构
+
+```
+播放速度控制 → 音频重采样 + 视频帧间隔调整 → 音视频同步保持
+     ↓              ↓                ↓              ↓
+Java UI选择 → Native Layer → 线性插值重采样 + 帧率调整 → 统一时间基准
+```
+
+##### 关键技术实现
+
+**1. Native层播放速度管理**
+
+```cpp
+class Player {
+private:
+    std::atomic<float> playback_speed_;  // 播放速度 (0.25-4.0)
+
+public:
+    // 设置播放速度
+    int setSpeed(float speed) {
+        // 限制播放速度范围
+        if (speed < 0.25f || speed > 4.0f) {
+            LOGE(TAG, "Invalid playback speed: %.2f (must be between 0.25 and 4.0)", speed);
+            return -1;
+        }
+        
+        playback_speed_ = speed;
+        
+        // 同步更新视频渲染器速度
+        if (videoRender) {
+            videoRender->setPlaybackSpeed(speed);
+        }
+        
+        return 0;
+    }
+    
+    float getSpeed() const {
+        return playback_speed_.load();
+    }
+};
+```
+
+**2. 音频倍速播放实现**
+
+采用**线性插值重采样算法**在音频回调中实时处理：
+
+```cpp
+int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData, int32_t numFrames) {
+    Player* player = static_cast<Player*>(userData);
+    float playback_speed = player->playback_speed_.load();
+    
+    if (playback_speed == 1.0f) {
+        // 正常速度，直接读取
+        bytes_read = player->readPCMDataFromBuffer(audioData, bytes_needed);
+    } else {
+        // 倍速播放，进行音频重采样
+        size_t source_bytes_needed = static_cast<size_t>(bytes_needed * playback_speed);
+        uint8_t* temp_buffer = new uint8_t[source_bytes_needed];
+        size_t temp_bytes_read = player->readPCMDataFromBuffer(temp_buffer, source_bytes_needed);
+        
+        if (temp_bytes_read > 0) {
+            // 线性插值重采样（支持多声道）
+            int16_t* source_samples = reinterpret_cast<int16_t*>(temp_buffer);
+            int16_t* output_samples = reinterpret_cast<int16_t*>(audioData);
+            
+            int source_frame_count = temp_bytes_read / (channels * 2);
+            int output_frame_count = bytes_needed / (channels * 2);
+            
+            // 为每个音频帧进行插值处理
+            for (int i = 0; i < output_frame_count; i++) {
+                float source_index = i * playback_speed;
+                int index1 = static_cast<int>(source_index);
+                int index2 = index1 + 1;
+                
+                // 为每个声道进行线性插值
+                for (int ch = 0; ch < channels; ch++) {
+                    if (index2 < source_frame_count) {
+                        float fraction = source_index - index1;
+                        int sample1_idx = index1 * channels + ch;
+                        int sample2_idx = index2 * channels + ch;
+                        int output_idx = i * channels + ch;
+                        
+                        output_samples[output_idx] = static_cast<int16_t>(
+                            source_samples[sample1_idx] * (1.0f - fraction) + 
+                            source_samples[sample2_idx] * fraction
+                        );
+                    } else if (index1 < source_frame_count) {
+                        output_samples[i * channels + ch] = source_samples[index1 * channels + ch];
+                    } else {
+                        output_samples[i * channels + ch] = 0;
+                    }
+                }
+            }
+            bytes_read = bytes_needed;
+        }
+        delete[] temp_buffer;
+    }
+    
+    // 根据播放速度调整时间推进
+    if (bytes_read > 0) {
+        double frames_played = static_cast<double>(bytes_read) / (channels * 2);
+        double time_increment = frames_played / static_cast<double>(sample_rate);
+        double adjusted_time_increment = time_increment * playback_speed;  // 倍速调整
+        
+        player->audio_playback_position_ = player->audio_playback_position_.load() + adjusted_time_increment;
+    }
+}
+```
+
+**3. 视频倍速播放实现**
+
+通过动态调整帧间隔实现视频倍速：
+
+```cpp
+class VideoRender {
+private:
+    double base_frame_duration_ms_;     // 原始帧间隔（毫秒）
+    double frame_duration_ms_;          // 当前帧间隔（已考虑速度）
+    std::atomic<float> playback_speed_; // 播放速度
+
+public:
+    void setPlaybackSpeed(float speed) {
+        playback_speed_ = speed;
+        
+        // 基于原始帧间隔重新计算当前帧间隔
+        frame_duration_ms_ = base_frame_duration_ms_ / speed;
+        
+        LOGI(TAG, "Video speed adjusted: base=%.2fms, current=%.2fms (%.2fx)", 
+             base_frame_duration_ms_, frame_duration_ms_, speed);
+    }
+    
+    void setVideoTiming(AVRational time_base, AVRational frame_rate) {
+        // 保存原始帧间隔
+        if (frame_rate.num > 0 && frame_rate.den > 0) {
+            base_frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
+        } else {
+            base_frame_duration_ms_ = 40.0; // 默认25fps
+        }
+        
+        // 根据当前播放速度计算实际帧间隔
+        float current_speed = playback_speed_.load();
+        frame_duration_ms_ = base_frame_duration_ms_ / current_speed;
+    }
+};
+```
+
+**4. 音视频同步保持**
+
+倍速播放时的同步策略：
+
+```cpp
+// 音频：通过重采样和时间调整保持倍速
+double adjusted_time_increment = time_increment * playback_speed;
+audio_playback_position_ += adjusted_time_increment;
+
+// 视频：通过帧间隔调整保持倍速
+frame_duration_ms_ = base_frame_duration_ms_ / playback_speed;
+
+// 同步检查：两者都基于相同的播放速度参数
+double audio_time = audio_playback_position_.load();
+double video_time = ptsToSeconds(frame_pts, video_time_base_);
+double sync_diff = video_time - audio_time;  // 同步差异检测
+```
+
+**5. UI交互实现**
+
+提供丰富的倍速选择界面：
+
+```java
+// MainActivity.java - 倍速选择器
+private void showSpeedSelector() {
+    final float[] speedValues = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
+    final String[] speedTexts = {"0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"};
+    
+    AlertDialog.Builder builder = new AlertDialog.Builder(this);
+    builder.setTitle("选择播放速度")
+           .setSingleChoiceItems(speedTexts, currentSelection, (dialog, which) -> {
+               float selectedSpeed = speedValues[which];
+               
+               // 调用native方法设置播放速度
+               int result = player.setSpeed(selectedSpeed);
+               if (result == 0) {
+                   speedButton.setText(speedTexts[which]);
+                   currentPlaybackSpeed = selectedSpeed;  // 保存状态
+                   Toast.makeText(this, "播放速度已设置为 " + speedTexts[which], Toast.LENGTH_SHORT).show();
+               }
+               dialog.dismiss();
+           })
+           .show();
+}
+
+// 播放状态恢复
+private void restorePlaybackSpeed() {
+    if (currentPlaybackSpeed != 1.0f) {
+        player.setSpeed(currentPlaybackSpeed);
+        Button speedButton = findViewById(R.id.button3);
+        speedButton.setText(formatSpeedText(currentPlaybackSpeed));
+    }
+}
+```
+
+##### 技术要点
+
+- **音频质量保证**：使用线性插值算法避免音频失真
+- **多声道支持**：确保立体声等多声道音频的正确处理
+- **内存管理**：动态分配临时缓冲区，避免内存泄漏
+- **状态持久化**：保存用户选择的播放速度，支持状态恢复
+- **性能优化**：正常播放时跳过重采样，减少CPU开销
+
+##### 
 
 ### day2
 

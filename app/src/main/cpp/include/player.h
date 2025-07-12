@@ -68,6 +68,10 @@ public:
     int setWatermark(const char* watermark_path, float x = 0.8f, float y = 0.8f, float scale = 0.2f, float alpha = 0.8f);  // 设置水印
     int clearWatermark();                               // 清除水印
     bool isWatermarkEnabled() const;                    // 检查水印是否启用
+    
+    // 播放速度控制
+    int setSpeed(float speed);                          // 设置播放速度 (0.25-4.0)
+    float getSpeed() const;                             // 获取当前播放速度
 
 private:
     PlayerState currentState;    // 当前播放器状态
@@ -78,6 +82,7 @@ private:
     double duration;           // 媒体总时长
     double currentPosition;    // 当前播放位置
     float volume_;             // 音量 (0.0-1.0)
+    std::atomic<float> playback_speed_;  // 播放速度 (0.25-4.0)
     
     // 音视频同步相关
     std::atomic<double> master_clock_;        // 主时钟（秒）

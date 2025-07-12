@@ -40,6 +40,7 @@ public class MainActivity extends AppCompatActivity {
     private boolean isUserSeeking = false;  // 标记用户是否正在拖动SeekBar
     private volatile boolean shouldUpdateProgress = true;  // 控制是否应该更新进度条
     private int lastSeekProgress = -1;  // 记录最后一次用户拖拽的位置
+    private float currentPlaybackSpeed = 1.0f;  // 当前播放速度
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -135,6 +136,24 @@ public class MainActivity extends AppCompatActivity {
                         progressThread.start();
                         Log.i(TAG, "Progress thread started");
                     }
+                    
+                    // 恢复播放速度（如果不是默认速度）
+                    if (currentPlaybackSpeed != 1.0f) {
+                        try {
+                            int result = player.setSpeed(currentPlaybackSpeed);
+                            if (result == 0) {
+                                Log.i(TAG, "Restored playback speed to: " + currentPlaybackSpeed + "x");
+                                // 更新速度按钮显示
+                                Button speedButton = findViewById(R.id.button3);
+                                speedButton.setText(formatSpeedText(currentPlaybackSpeed));
+                            } else {
+                                Log.e(TAG, "Failed to restore playback speed: " + result);
+                            }
+                        } catch (Exception e) {
+                            Log.e(TAG, "Exception restoring speed: " + e.getMessage());
+                        }
+                    }
+                    
                     play.setText("暂停");
                     break;
                 case Playing:
@@ -183,26 +202,9 @@ public class MainActivity extends AppCompatActivity {
 
         Button speed = findViewById(R.id.button3);
         speed.setText("1x");
-        speed.setVisibility(View.INVISIBLE);
         speed.setOnClickListener(v -> {
-            switch (speed.getText().toString()) {
-                case "2x":
-                    player.setSpeed(3);
-                    speed.setText("3x");
-                    break;
-                case "3x":
-                    player.setSpeed(0.5f);
-                    speed.setText("0.5x");
-                    break;
-                case "0.5x":
-                    player.setSpeed(1);
-                    speed.setText("1x");
-                    break;
-                case "1x":
-                    player.setSpeed(2);
-                    speed.setText("2x");
-                    break;
-            }
+            Log.i(TAG, "Speed button clicked");
+            showSpeedSelector();
         });
 
         // 水印按钮
@@ -394,9 +396,23 @@ public class MainActivity extends AppCompatActivity {
                    
                    Toast.makeText(this, "已选择: " + selectedFile.getName(), Toast.LENGTH_SHORT).show();
                })
-               .setNegativeButton("取消", null)
-               .show();
-    }
+                               .setNegativeButton("取消", null)
+                .show();
+     }
+     
+     // 格式化播放速度文本
+     private String formatSpeedText(float speed) {
+         if (speed == 0.25f) return "0.25x";
+         if (speed == 0.5f) return "0.5x";
+         if (speed == 0.75f) return "0.75x";
+         if (speed == 1.0f) return "1x";
+         if (speed == 1.25f) return "1.25x";
+         if (speed == 1.5f) return "1.5x";
+         if (speed == 2.0f) return "2x";
+         if (speed == 3.0f) return "3x";
+         if (speed == 4.0f) return "4x";
+         return String.format("%.2fx", speed);
+     }
     
     // 扫描sdcard目录下的视频文件
     private List<File> scanVideoFiles() {
@@ -441,5 +457,58 @@ public class MainActivity extends AppCompatActivity {
         return name.endsWith(".mp4") || name.endsWith(".avi") || name.endsWith(".mkv") || 
                name.endsWith(".mov") || name.endsWith(".wmv") || name.endsWith(".flv") ||
                name.endsWith(".3gp") || name.endsWith(".webm");
+    }
+    
+    // 显示倍速选择器
+    private void showSpeedSelector() {
+        // 倍速选项和对应的显示文本
+        final float[] speedValues = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
+        final String[] speedTexts = {"0.25x", "0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x", "3x", "4x"};
+        
+        // 获取当前速度（默认1.0x）
+        Button speedButton = findViewById(R.id.button3);
+        String currentSpeedText = speedButton.getText().toString();
+        int currentSelection = 3; // 默认选择1x
+        
+        // 找到当前选中的速度
+        for (int i = 0; i < speedTexts.length; i++) {
+            if (speedTexts[i].equals(currentSpeedText)) {
+                currentSelection = i;
+                break;
+            }
+        }
+        
+        // 创建选择对话框
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("选择播放速度")
+               .setSingleChoiceItems(speedTexts, currentSelection, (dialog, which) -> {
+                   float selectedSpeed = speedValues[which];
+                   String selectedText = speedTexts[which];
+                   
+                   Log.i(TAG, "Speed selected: " + selectedSpeed + "x");
+                   
+                                       // 调用native方法设置播放速度
+                    try {
+                        int result = player.setSpeed(selectedSpeed);
+                        if (result == 0) {
+                            // 设置成功，更新按钮文本和保存状态
+                            speedButton.setText(selectedText);
+                            currentPlaybackSpeed = selectedSpeed;  // 保存当前速度
+                            Toast.makeText(this, "播放速度已设置为 " + selectedText, Toast.LENGTH_SHORT).show();
+                            Log.i(TAG, "Speed set successfully to: " + selectedSpeed + "x");
+                        } else {
+                            // 设置失败
+                            Toast.makeText(this, "设置播放速度失败", Toast.LENGTH_SHORT).show();
+                            Log.e(TAG, "Failed to set speed: " + result);
+                        }
+                    } catch (Exception e) {
+                        Log.e(TAG, "Exception setting speed: " + e.getMessage());
+                        Toast.makeText(this, "设置播放速度时出错", Toast.LENGTH_SHORT).show();
+                    }
+                   
+                   dialog.dismiss();
+               })
+               .setNegativeButton("取消", null)
+               .show();
     }
 }

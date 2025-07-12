@@ -86,8 +86,14 @@ public class Player {
     public PlayerState getState() {
         return mState;
     }
-    public void setSpeed(float speed) {
-        nativeSetSpeed(speed);
+    /**
+     * 设置播放速度
+     * @param speed 播放速度 (0.25-4.0)
+     * @return 0表示成功，负数表示失败
+     */
+    public int setSpeed(float speed) {
+        Log.i("Player", "Setting playback speed to: " + speed + "x");
+        return nativeSetSpeed(speed);
     }
     
     /**
