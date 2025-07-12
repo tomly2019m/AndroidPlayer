@@ -425,6 +425,12 @@ int Player::play() {
         LOGI(TAG, "AudioDecoder started");
     }
 
+    // 等待音频缓冲区先填充，否则会导致音频播放卡顿
+    if (audioRender) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    
+
     // 3. 最后启动渲染器 - 开始从帧队列获取帧并渲染
     if (videoRender && !videoRender->start()) {
         LOGE(TAG, "Failed to start video render");

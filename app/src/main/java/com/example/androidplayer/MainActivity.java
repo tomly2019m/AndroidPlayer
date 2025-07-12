@@ -33,6 +33,8 @@ public class MainActivity extends AppCompatActivity {
     private Handler mHandler;
     private SeekBar mSeekBar;
     private boolean isUserSeeking = false;  // 标记用户是否正在拖动SeekBar
+    private volatile boolean shouldUpdateProgress = true;  // 控制是否应该更新进度条
+    private int lastSeekProgress = -1;  // 记录最后一次用户拖拽的位置
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -50,10 +52,13 @@ public class MainActivity extends AppCompatActivity {
         mHandler = new Handler(Looper.getMainLooper()) {
             public void handleMessage(@NonNull Message msg) {
                 super.handleMessage(msg);
-                if (msg.what == 1) {
+                if (msg.what == 1 && shouldUpdateProgress && !isUserSeeking) {
                     Bundle bundle = msg.getData();
                     int progress = bundle.getInt("progress");
-                    mSeekBar.setProgress(progress);
+                    // 双重检查，确保用户没有在拖拽时更新进度条
+                    if (!isUserSeeking && shouldUpdateProgress) {
+                        mSeekBar.setProgress(progress);
+                    }
                 }
             }
         };
@@ -64,7 +69,7 @@ public class MainActivity extends AppCompatActivity {
         //validFileExist("/sdcard/test-tlp.mp4");
         //player.test();
 
-        player.setDataSource("file:/sdcard/857852097_nb3-1-16.mp4");
+        player.setDataSource("file:/sdcard/test-tlp.mp4");
 
         ((SurfaceView) findViewById(R.id.surfaceView)).getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -86,18 +91,28 @@ public class MainActivity extends AppCompatActivity {
         Thread progressThread = new Thread(() -> {
             int progress;
             while (true) {
-                progress = (int) Math.round(player.getProgress() * 100);
-//                Log.i("progress", "current progress: " + progress);
-                
-                // 只有在用户没有拖动SeekBar时才更新进度
-                if (!isUserSeeking) {
-                    setSeekBar(progress);
-                }
-                
                 try {
-                    Thread.sleep(500);
+                    progress = (int) Math.round(player.getProgress() * 100);
+                    
+                    // 多重检查：用户没有拖动 AND 应该更新进度 AND 播放器状态正常
+                    if (!isUserSeeking && shouldUpdateProgress && 
+                        (player.getState() == Player.PlayerState.Playing || 
+                         player.getState() == Player.PlayerState.Paused)) {
+                        setSeekBar(progress);
+                    }
+                    
+                    Thread.sleep(200); // 减少更新间隔，提供更流畅的体验
                 } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Exception e) {
+                    Log.e(TAG, "Error in progress thread: " + e.getMessage());
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
             }
         });
@@ -138,12 +153,24 @@ public class MainActivity extends AppCompatActivity {
         Button stop = findViewById(R.id.button2);
         stop.setOnClickListener(v -> {
             Log.i(TAG, "Stop button clicked");
+            
+            // 先停止进度更新
+            shouldUpdateProgress = false;
+            isUserSeeking = false;
+            
+            // 清除Handler中的所有消息
+            mHandler.removeCallbacksAndMessages(null);
+            
+            // 停止播放器
             player.stop();
             play.setText("播放");
-            setSeekBar(0);
             
-            // 重置用户拖动状态
-            isUserSeeking = false;
+            // 重置进度条
+            mSeekBar.setProgress(0);
+            
+            // 重置所有状态
+            lastSeekProgress = -1;
+            shouldUpdateProgress = true;
             
             Log.i(TAG, "Player stopped, state: " + player.getState());
         });
@@ -176,35 +203,65 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser) {
-                    // 用户拖动时只记录位置，不执行seek
+                    // 用户拖动时记录位置，用于显示预览
+                    lastSeekProgress = progress;
                     Log.i("onProgressChanged", "User dragging to: " + progress + "%");
-                    // 这里可以选择显示预览位置，但不实际跳转
+                    // 这里可以添加时间预览显示逻辑
                 }
             }
             
             @Override
             public void onStartTrackingTouch(SeekBar seekBar) {
                 Log.i("SeekBar", "User started dragging");
+                // 立即停止进度更新
                 isUserSeeking = true;
+                shouldUpdateProgress = false;
+                
+                // 清除Handler中待处理的进度更新消息
+                mHandler.removeMessages(1);
+                
+                // 记录开始拖拽的位置
+                lastSeekProgress = seekBar.getProgress();
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-                Log.i("SeekBar", "User stopped dragging, seeking to: " + seekBar.getProgress() + "%");
-                isUserSeeking = false;
-                // 只在用户放手时执行seek操作
-                player.seek((double) seekBar.getProgress() / 100);
+                final int finalProgress = seekBar.getProgress();
+                Log.i("SeekBar", "User stopped dragging, seeking to: " + finalProgress + "%");
+                
+                try {
+                    // 执行seek操作
+                    player.seek((double) finalProgress / 100);
+                    
+                    // 短暂延迟后恢复进度更新，给seek操作一些时间完成
+                    mHandler.postDelayed(() -> {
+                        isUserSeeking = false;
+                        shouldUpdateProgress = true;
+                        lastSeekProgress = -1;
+                        Log.i("SeekBar", "Progress updates resumed after seek");
+                    }, 300); // 300ms延迟
+                    
+                } catch (Exception e) {
+                    Log.e("SeekBar", "Seek operation failed: " + e.getMessage());
+                    // 即使seek失败也要恢复进度更新
+                    isUserSeeking = false;
+                    shouldUpdateProgress = true;
+                    lastSeekProgress = -1;
+                }
             }
         });
     }
 
     private void setSeekBar(int progress) {
-        Bundle bundle = new Bundle();
-        bundle.putInt("progress", progress);
-        Message msg = new Message();
-        msg.setData(bundle);
-        msg.what = 1;
-        mHandler.sendMessage(msg);
+        // 只有在应该更新进度且用户没有拖拽时才发送消息
+        if (shouldUpdateProgress && !isUserSeeking) {
+            Bundle bundle = new Bundle();
+            bundle.putInt("progress", progress);
+            Message msg = new Message();
+            msg.setData(bundle);
+            msg.what = 1;
+            mHandler.sendMessage(msg);
+        }
     }
 
 
