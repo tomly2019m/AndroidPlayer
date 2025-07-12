@@ -295,7 +295,7 @@ player.clearWatermark();
 videoRender->setWatermark(watermark_path, x, y, scale, alpha);
 ```
 
-**遇到的问题**
+##### **遇到的问题**
 
 代码中设置的是正方形水印
 
@@ -426,19 +426,13 @@ int Player::seek(double position) {
 - **状态管理**：seek开始时设置标志，到达目标时自动清除
 - **性能优化**：最小化丢帧数量，快速退出seek模式
 
+#### 倍速播放的实现
+
 ### day2
 
 #### 整体流程
 
 ![image-20250711083226524](Readme.assets/image-20250711083226524.png)
-
-**视频播放流程**
-
-
-
-
-
-
 
 #### 视频渲染器（VideoRender）的设计
 

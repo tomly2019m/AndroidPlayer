@@ -70,7 +70,8 @@ public class MainActivity extends AppCompatActivity {
         //validFileExist("/sdcard/test-tlp.mp4");
         //player.test();
 
-        player.setDataSource("file:/sdcard/test-tlp.mp4");
+        player.setDataSource("file:/sdcard/857852097_nb3-1-16.mp4");
+//        player.setDataSource("file:/sdcard/test2_tlp.mp4");
 
         ((SurfaceView) findViewById(R.id.surfaceView)).getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override

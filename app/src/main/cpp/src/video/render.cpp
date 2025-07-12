@@ -1122,7 +1122,7 @@ bool VideoRender::createWatermarkTexture() {
         watermark_height = watermark_size * video_aspect;
     } else {
         // 视频较高，需要增大水印的宽度来补偿压缩
-        watermark_width = watermark_size / video_aspect;
+        watermark_width = watermark_size * video_aspect;
     }
     
     const float watermark_vertices[] = {
