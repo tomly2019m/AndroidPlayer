@@ -37,10 +37,15 @@ AudioDecoder::AudioDecoder()
     , pcm_frame_callback_(nullptr)
     , packet_get_callback_(nullptr)
     , decoded_frame_count_(0)
-    , dropped_frame_count_(0) {
+    , dropped_frame_count_(0)
+    , seek_target_pts_ms_(0)
+    , has_seek_target_(false) {
     
     // 初始化目标声道布局（兼容旧版本FFmpeg）
     target_channel_layout_ = 0;
+    
+    // 初始化音频时间基
+    audio_time_base_ = {0, 0};
     
     DEFAULT_LOGI("AudioDecoder created");
 }
@@ -513,8 +518,30 @@ bool AudioDecoder::convertToPCM(AVFrame* src_frame) {
         int data_size = av_samples_get_buffer_size(nullptr, target_channels_, 
                                                   converted_samples, target_sample_format_, 1);
         
-        // 简化PTS处理，直接使用原始PTS
+        // 处理PTS并检查seek目标
         int64_t adjusted_pts = src_frame->pts;
+        
+        // 如果有seek目标，检查是否需要丢弃此帧
+        if (has_seek_target_) {
+            // 将PTS转换为毫秒
+            int64_t pts_ms = 0;
+            if (audio_time_base_.den > 0 && adjusted_pts != AV_NOPTS_VALUE) {
+                pts_ms = av_rescale_q(adjusted_pts, audio_time_base_, {1, 1000});
+            }
+            
+            // 如果当前帧的PTS小于目标时间戳，丢弃此帧
+            if (pts_ms < seek_target_pts_ms_) {
+                DEFAULT_LOGD("Dropping audio frame before seek target: pts=%lld ms, target=%lld ms",
+                            pts_ms, seek_target_pts_ms_.load());
+                dropped_frame_count_++;
+                return true; // 返回true表示处理成功，但不输出此帧
+            }
+            
+            // 找到第一个符合条件的帧后，清除seek目标
+            has_seek_target_ = false;
+            DEFAULT_LOGI("AudioDecoder seek completed at pts=%lld ms (target=%lld ms)", 
+                        pts_ms, seek_target_pts_ms_.load());
+        }
         
         // 创建PCM帧结构
         PCMFrame pcm_frame;
@@ -588,4 +615,43 @@ bool AudioDecoder::getPacketFromQueue(AVPacket** packet) {
         return false;
     }
     return packet_get_callback_(packet);
+}
+
+// 重置解码器状态（用于seek操作）
+void AudioDecoder::reset() {
+    DEFAULT_LOGI("Resetting AudioDecoder for seek operation");
+    
+    // 刷新解码器缓冲区
+    if (codec_context_) {
+        avcodec_flush_buffers(codec_context_);
+    }
+    
+    // 重置重采样器状态
+    if (swr_context_) {
+        // 重新初始化重采样器以清理内部状态
+        swr_close(swr_context_);
+        int ret = swr_init(swr_context_);
+        if (ret < 0) {
+            DEFAULT_LOGE("Failed to reinitialize swr context after reset: %s", get_error_string(ret));
+        }
+    }
+    
+    // 清除seek目标
+    has_seek_target_ = false;
+    seek_target_pts_ms_ = 0;
+    
+    DEFAULT_LOGI("AudioDecoder reset completed");
+}
+
+// 设置seek目标时间戳（毫秒）
+void AudioDecoder::setSeekTargetPts(int64_t target_pts_ms) {
+    seek_target_pts_ms_ = target_pts_ms;
+    has_seek_target_ = true;
+    DEFAULT_LOGI("AudioDecoder seek target set to: %lld ms", target_pts_ms);
+}
+
+// 设置音频时间基（用于PTS转换）
+void AudioDecoder::setAudioTimeBase(AVRational time_base) {
+    audio_time_base_ = time_base;
+    DEFAULT_LOGI("AudioDecoder time base set to: %d/%d", time_base.num, time_base.den);
 }

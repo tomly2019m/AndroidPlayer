@@ -678,11 +678,17 @@ int Player::seek(double position) {
         if (videoRender) {
             videoRender->pause();
         }
+        if (audioRender) {
+            audioRender->pause(true);
+        }
         if (demuxer) {
             demuxer->pause();
         }
         if (videoDecoder) {
             videoDecoder->pause();
+        }
+        if (audioDecoder) {
+            audioDecoder->pause();
         }
     }
     
@@ -766,9 +772,19 @@ int Player::seek(double position) {
     
     // 重置音频解码器状态
     if (audioDecoder) {
-        // 注意：如果AudioDecoder也有类似的reset方法，需要调用
-        // audioDecoder->reset();
-        LOGI(TAG, "Audio decoder reset (if supported)");
+        audioDecoder->reset();
+        
+        // 设置音频流时间基（用于精确seek的PTS转换）
+        if (demuxer) {
+            AVRational timeBase = demuxer->getAudioTimeBase();
+            audioDecoder->setAudioTimeBase(timeBase);
+            LOGI(TAG, "Set audio decoder time_base: %d/%d", timeBase.num, timeBase.den);
+        }
+        
+        // 设置目标时间戳让解码器进行精确seek
+        // 解码器将丢弃PTS小于目标时间戳的所有帧
+        audioDecoder->setSeekTargetPts(timestamp_ms);
+        LOGI(TAG, "Set audio decoder seek target: %lld ms", timestamp_ms);
     }
     
     // 重置渲染器时间状态

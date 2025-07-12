@@ -109,6 +109,24 @@ public:
     void flush();
 
     /**
+     * 重置解码器状态（用于seek操作）
+     */
+    void reset();
+
+    /**
+     * 设置seek目标时间戳（毫秒）
+     * 解码器将丢弃PTS小于目标时间戳的所有帧
+     * @param target_pts_ms 目标时间戳（毫秒）
+     */
+    void setSeekTargetPts(int64_t target_pts_ms);
+
+    /**
+     * 设置音频时间基（用于PTS转换）
+     * @param time_base 音频时间基
+     */
+    void setAudioTimeBase(AVRational time_base);
+
+    /**
      * 获取当前状态
      * @return 当前状态
      */
@@ -254,6 +272,11 @@ private:
     // 统计信息
     std::atomic<int64_t> decoded_frame_count_;      // 已解码帧数
     std::atomic<int64_t> dropped_frame_count_;      // 丢弃帧数
+
+    // Seek相关
+    AVRational audio_time_base_;                    // 音频时间基（用于PTS转换）
+    std::atomic<int64_t> seek_target_pts_ms_;       // seek目标时间戳（毫秒）
+    std::atomic<bool> has_seek_target_;             // 是否有seek目标
 };
 
 #endif //ANDROIDPLAYER_AUDIO_DECODER_H
