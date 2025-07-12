@@ -1596,6 +1596,60 @@ bool Player::shouldRenderVideoFrameNow(int64_t pts) {
     return (sync_diff >= -0.08 && sync_diff <= 0.08);
 }
 
+// 水印相关方法实现
+
+// 设置水印
+int Player::setWatermark(const char* watermark_path, float x, float y, float scale, float alpha) {
+    if (!watermark_path || strlen(watermark_path) == 0) {
+        LOGE(TAG, "Invalid watermark path");
+        return -1;
+    }
+    
+    LOGI(TAG, "Setting watermark: path=%s, pos=(%.2f,%.2f), scale=%.2f, alpha=%.2f",
+         watermark_path, x, y, scale, alpha);
+    
+    // 检查视频渲染器是否存在
+    if (!videoRender) {
+        LOGE(TAG, "VideoRender not initialized");
+        return -2;
+    }
+    
+    // 调用VideoRender的setWatermark方法
+    if (!videoRender->setWatermark(watermark_path, x, y, scale, alpha)) {
+        LOGE(TAG, "Failed to set watermark in VideoRender");
+        return -3;
+    }
+    
+    LOGI(TAG, "Watermark set successfully");
+    return 0;
+}
+
+// 清除水印
+int Player::clearWatermark() {
+    LOGI(TAG, "Clearing watermark");
+    
+    // 检查视频渲染器是否存在
+    if (!videoRender) {
+        LOGE(TAG, "VideoRender not initialized");
+        return -1;
+    }
+    
+    // 调用VideoRender的clearWatermark方法
+    videoRender->clearWatermark();
+    
+    LOGI(TAG, "Watermark cleared successfully");
+    return 0;
+}
+
+// 检查水印是否启用
+bool Player::isWatermarkEnabled() const {
+    if (!videoRender) {
+        return false;
+    }
+    
+    return videoRender->isWatermarkEnabled();
+}
+
 
 
 

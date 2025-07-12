@@ -63,6 +63,11 @@ public:
     void setAudioSampleRate(int sample_rate);           // 设置音频采样率
     int getAudioSampleRate() const;                     // 获取当前音频采样率
     int getOriginalAudioSampleRate() const;             // 获取原始音频采样率
+    
+    // 水印控制
+    int setWatermark(const char* watermark_path, float x = 0.8f, float y = 0.8f, float scale = 0.2f, float alpha = 0.8f);  // 设置水印
+    int clearWatermark();                               // 清除水印
+    bool isWatermarkEnabled() const;                    // 检查水印是否启用
 
 private:
     PlayerState currentState;    // 当前播放器状态

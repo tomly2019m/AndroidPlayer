@@ -151,6 +151,28 @@ public:
      */
     void resetTiming();
 
+    /**
+     * 设置水印
+     * @param watermark_path 水印图片路径
+     * @param x 水印X坐标（0.0-1.0，相对于视频宽度的比例）
+     * @param y 水印Y坐标（0.0-1.0，相对于视频高度的比例）
+     * @param scale 水印缩放比例（0.0-1.0）
+     * @param alpha 水印透明度（0.0-1.0）
+     * @return 是否成功设置
+     */
+    bool setWatermark(const char* watermark_path, float x = 0.8f, float y = 0.8f, float scale = 0.2f, float alpha = 0.8f);
+
+    /**
+     * 清除水印
+     */
+    void clearWatermark();
+
+    /**
+     * 是否启用水印
+     * @return 水印状态
+     */
+    bool isWatermarkEnabled() const;
+
 
 
 private:
@@ -247,6 +269,30 @@ private:
      */
     bool getYUVFrameFromQueue(YUVFrame** frame);
 
+    /**
+     * 加载水印图片
+     * @param watermark_path 水印图片路径
+     * @return 是否成功加载
+     */
+    bool loadWatermarkImage(const char* watermark_path);
+
+    /**
+     * 创建水印纹理
+     * @return 是否成功
+     */
+    bool createWatermarkTexture();
+
+    /**
+     * 渲染水印
+     * @return 是否成功
+     */
+    bool renderWatermark();
+
+    /**
+     * 清理水印资源
+     */
+    void cleanupWatermark();
+
 
 
 private:
@@ -305,6 +351,23 @@ private:
     GLint u_texture_location_;                      // U纹理uniform位置
     GLint v_texture_location_;                      // V纹理uniform位置
 
+    // 水印相关
+    bool watermark_enabled_;                        // 水印是否启用
+    GLuint watermark_texture_;                      // 水印纹理
+    GLuint watermark_shader_program_;               // 水印着色器程序
+    GLuint watermark_vertex_shader_;                // 水印顶点着色器
+    GLuint watermark_fragment_shader_;              // 水印片段着色器
+    GLuint watermark_vbo_;                          // 水印顶点缓冲对象
+    GLint watermark_position_location_;             // 水印位置属性位置
+    GLint watermark_texcoord_location_;             // 水印纹理坐标属性位置
+    GLint watermark_texture_location_;              // 水印纹理uniform位置
+    GLint watermark_alpha_location_;                // 水印透明度uniform位置
+    float watermark_x_, watermark_y_;               // 水印位置
+    float watermark_scale_;                         // 水印缩放比例
+    float watermark_alpha_;                         // 水印透明度
+    int watermark_width_, watermark_height_;        // 水印图片尺寸
+    unsigned char* watermark_data_;                 // 水印图片数据
+
     // 回调函数
     YUVFrameGetCallback yuv_frame_get_callback_;    // YUV帧获取回调
     RenderCompleteCallback render_complete_callback_; // 渲染完成回调
@@ -318,6 +381,8 @@ private:
     // 着色器源代码
     static const char* vertex_shader_source_;       // 顶点着色器源代码
     static const char* fragment_shader_source_;     // 片段着色器源代码
+    static const char* watermark_vertex_shader_source_; // 水印顶点着色器源代码
+    static const char* watermark_fragment_shader_source_; // 水印片段着色器源代码
 };
 
 #endif //ANDROIDPLAYER_VIDEO_RENDER_H

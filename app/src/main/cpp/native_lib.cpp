@@ -195,3 +195,56 @@ Java_com_example_androidplayer_Player_nativeSetSpeed(JNIEnv *env, jobject thiz, 
     LOGW(TAG, "nativeSetSpeed not implemented yet");
     return -1; // 返回错误码表示功能未实现
 }
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeSetWatermark(JNIEnv *env, jobject thiz, jstring watermark_path,
+                                                        jfloat x, jfloat y, jfloat scale, jfloat alpha) {
+    LOGI(TAG, "nativeSetWatermark called - path: %s, pos:(%.2f,%.2f), scale:%.2f, alpha:%.2f", 
+         watermark_path ? "provided" : "null", x, y, scale, alpha);
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+    
+    // 转换水印路径
+    std::string path = jstringToString(env, watermark_path);
+    if (path.empty()) {
+        LOGE(TAG, "Watermark path is empty");
+        return -2;
+    }
+    
+    // 设置水印
+    int result = player->setWatermark(path.c_str(), x, y, scale, alpha);
+    if (result == 0) {
+        LOGI(TAG, "nativeSetWatermark completed successfully");
+    } else {
+        LOGE(TAG, "nativeSetWatermark failed with error: %d", result);
+    }
+    
+    return result;
+}
+
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeClearWatermark(JNIEnv *env, jobject thiz) {
+    LOGI(TAG, "nativeClearWatermark called");
+    
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+    
+    // 清除水印
+    int result = player->clearWatermark();
+    if (result == 0) {
+        LOGI(TAG, "nativeClearWatermark completed successfully");
+    } else {
+        LOGE(TAG, "nativeClearWatermark failed with error: %d", result);
+    }
+    
+    return result;
+}

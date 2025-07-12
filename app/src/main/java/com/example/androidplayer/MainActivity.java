@@ -198,6 +198,39 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
+        // 水印按钮
+        Button setWatermark = findViewById(R.id.btnSetWatermark);
+        setWatermark.setOnClickListener(v -> {
+            Log.i(TAG, "Set watermark button clicked");
+            // 使用测试水印路径（实际上会创建程序内置的测试水印）
+            String watermarkPath = "test_watermark";
+            
+            // 设置水印在右下角，缩放为20%，透明度80%
+            int result = player.setWatermark(watermarkPath, 0.8f, 0.8f, 0.2f, 0.8f);
+            
+            if (result == 0) {
+                Log.i(TAG, "Watermark set successfully");
+                // 可以在这里添加Toast提示
+            } else {
+                Log.e(TAG, "Failed to set watermark, error code: " + result);
+                // 可以在这里添加错误提示
+            }
+        });
+
+        Button clearWatermark = findViewById(R.id.btnClearWatermark);
+        clearWatermark.setOnClickListener(v -> {
+            Log.i(TAG, "Clear watermark button clicked");
+            int result = player.clearWatermark();
+            
+            if (result == 0) {
+                Log.i(TAG, "Watermark cleared successfully");
+                // 可以在这里添加Toast提示
+            } else {
+                Log.e(TAG, "Failed to clear watermark, error code: " + result);
+                // 可以在这里添加错误提示
+            }
+        });
+
         mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             
             @Override

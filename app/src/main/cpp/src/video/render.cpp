@@ -46,6 +46,31 @@ void main() {
 }
 )";
 
+// 水印顶点着色器源代码 (OpenGL ES 2.0兼容)
+const char* VideoRender::watermark_vertex_shader_source_ = R"(
+attribute vec4 a_position;
+attribute vec2 a_texcoord;
+varying vec2 v_texcoord;
+
+void main() {
+    gl_Position = a_position;
+    v_texcoord = a_texcoord;
+}
+)";
+
+// 水印片段着色器源代码 (OpenGL ES 2.0兼容)
+const char* VideoRender::watermark_fragment_shader_source_ = R"(
+precision mediump float;
+varying vec2 v_texcoord;
+uniform sampler2D watermark_texture;
+uniform float alpha;
+
+void main() {
+    vec4 texColor = texture2D(watermark_texture, v_texcoord);
+    gl_FragColor = vec4(texColor.rgb, texColor.a * alpha);
+}
+)";
+
 // 构造函数
 VideoRender::VideoRender() 
     : state_(State::IDLE)
@@ -81,6 +106,23 @@ VideoRender::VideoRender()
     , y_texture_location_(-1)
     , u_texture_location_(-1)
     , v_texture_location_(-1)
+    , watermark_enabled_(false)
+    , watermark_texture_(0)
+    , watermark_shader_program_(0)
+    , watermark_vertex_shader_(0)
+    , watermark_fragment_shader_(0)
+    , watermark_vbo_(0)
+    , watermark_position_location_(-1)
+    , watermark_texcoord_location_(-1)
+    , watermark_texture_location_(-1)
+    , watermark_alpha_location_(-1)
+    , watermark_x_(0.8f)
+    , watermark_y_(0.8f)
+    , watermark_scale_(0.2f)
+    , watermark_alpha_(0.8f)
+    , watermark_width_(0)
+    , watermark_height_(0)
+    , watermark_data_(nullptr)
     , yuv_frame_get_callback_(nullptr)
     , render_complete_callback_(nullptr)
     , rendered_frame_count_(0)
@@ -671,6 +713,24 @@ bool VideoRender::performRender() {
     // 绘制
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     
+    // 渲染水印（如果启用）
+    if (watermark_enabled_) {
+        // 如果水印纹理还没有创建，在渲染线程中创建
+        if (watermark_texture_ == 0 && watermark_data_) {
+            LOGI(TAG, "Creating watermark texture in render thread");
+            if (!createWatermarkTexture()) {
+                LOGE(TAG, "Failed to create watermark texture in render thread");
+                watermark_enabled_ = false; // 禁用水印以避免重复尝试
+            }
+        }
+        
+        if (watermark_texture_ != 0 && watermark_shader_program_ != 0) {
+            if (!renderWatermark()) {
+                LOGW(TAG, "Failed to render watermark");
+            }
+        }
+    }
+    
     // 交换缓冲区
     if (!eglSwapBuffers(egl_display_, egl_surface_)) {
         LOGE(TAG, "Failed to swap EGL buffers");
@@ -688,6 +748,10 @@ GLuint VideoRender::compileShader(GLenum type, const char* source) {
         return 0;
     }
     
+    // 输出着色器源代码用于调试
+    const char* shader_type_str = (type == GL_VERTEX_SHADER) ? "VERTEX" : "FRAGMENT";
+    LOGI(TAG, "Compiling %s shader source:\n%s", shader_type_str, source);
+    
     glShaderSource(shader, 1, &source, nullptr);
     glCompileShader(shader);
     
@@ -700,13 +764,17 @@ GLuint VideoRender::compileShader(GLenum type, const char* source) {
         if (info_length > 0) {
             char* info_log = new char[info_length];
             glGetShaderInfoLog(shader, info_length, nullptr, info_log);
-            LOGE(TAG, "Shader compile error: %s", info_log);
+            LOGE(TAG, "Shader compile error (%s): %s", shader_type_str, info_log);
+            LOGE(TAG, "Failed shader source:\n%s", source);
             delete[] info_log;
+        } else {
+            LOGE(TAG, "Shader compile failed but no error log available");
         }
         glDeleteShader(shader);
         return 0;
     }
     
+    LOGI(TAG, "%s shader compiled successfully", shader_type_str);
     return shader;
 }
 
@@ -789,6 +857,9 @@ void VideoRender::cleanupOpenGL() {
         fragment_shader_ = 0;
     }
     
+    // 清理水印资源
+    cleanupWatermark();
+    
     LOGI(TAG, "OpenGL resources cleaned up");
 }
 
@@ -838,6 +909,280 @@ void VideoRender::cleanup() {
 void VideoRender::setState(State new_state) {
     state_ = new_state;
     LOGI(TAG, "VideoRender state changed to: %d", static_cast<int>(new_state));
+}
+
+// 设置水印
+bool VideoRender::setWatermark(const char* watermark_path, float x, float y, float scale, float alpha) {
+    if (!watermark_path || strlen(watermark_path) == 0) {
+        LOGE(TAG, "Invalid watermark path");
+        return false;
+    }
+    
+    LOGI(TAG, "Setting watermark: %s, pos:(%.2f,%.2f), scale:%.2f, alpha:%.2f", 
+         watermark_path, x, y, scale, alpha);
+    
+    // 保存水印参数
+    watermark_x_ = x;
+    watermark_y_ = y;
+    watermark_scale_ = scale;
+    watermark_alpha_ = alpha;
+    
+    // 加载水印图片
+    if (!loadWatermarkImage(watermark_path)) {
+        LOGE(TAG, "Failed to load watermark image");
+        return false;
+    }
+    
+    // 标记水印已启用，纹理将在渲染线程中创建
+    watermark_enabled_ = true;
+    LOGI(TAG, "Watermark parameters set, texture will be created in render thread");
+    return true;
+}
+
+// 清除水印
+void VideoRender::clearWatermark() {
+    LOGI(TAG, "Clearing watermark");
+    watermark_enabled_ = false;
+    cleanupWatermark();
+}
+
+// 是否启用水印
+bool VideoRender::isWatermarkEnabled() const {
+    return watermark_enabled_;
+}
+
+// 加载水印图片
+bool VideoRender::loadWatermarkImage(const char* watermark_path) {
+    // 简化实现：创建一个测试水印图案
+    // 实际项目中可以使用stb_image或其他图片加载库
+    
+    LOGI(TAG, "Loading watermark from: %s", watermark_path);
+    
+    // 创建一个简单的64x64像素的测试水印
+    watermark_width_ = 64;
+    watermark_height_ = 64;
+    
+    // 清理之前的数据
+    if (watermark_data_) {
+        delete[] watermark_data_;
+    }
+    
+    // 分配内存 (RGBA格式)
+    watermark_data_ = new unsigned char[watermark_width_ * watermark_height_ * 4];
+    
+    // 创建一个简单的测试图案（彩色方块）
+    for (int y = 0; y < watermark_height_; y++) {
+        for (int x = 0; x < watermark_width_; x++) {
+            int index = (y * watermark_width_ + x) * 4;
+            
+            // 创建渐变色彩方块
+            float fx = (float)x / watermark_width_;
+            float fy = (float)y / watermark_height_;
+            
+            if (x < 32 && y < 32) {
+                // 左上角红色渐变
+                watermark_data_[index] = (unsigned char)(255 * fx);     // R
+                watermark_data_[index + 1] = 0;                         // G
+                watermark_data_[index + 2] = 0;                         // B
+                watermark_data_[index + 3] = 180;                       // A
+            } else if (x >= 32 && y < 32) {
+                // 右上角绿色渐变
+                watermark_data_[index] = 0;                             // R
+                watermark_data_[index + 1] = (unsigned char)(255 * fx); // G
+                watermark_data_[index + 2] = 0;                         // B
+                watermark_data_[index + 3] = 180;                       // A
+            } else if (x < 32 && y >= 32) {
+                // 左下角蓝色渐变
+                watermark_data_[index] = 0;                             // R
+                watermark_data_[index + 1] = 0;                         // G
+                watermark_data_[index + 2] = (unsigned char)(255 * fy); // B
+                watermark_data_[index + 3] = 180;                       // A
+            } else {
+                // 右下角白色渐变
+                unsigned char val = (unsigned char)(255 * (fx + fy) / 2);
+                watermark_data_[index] = val;                           // R
+                watermark_data_[index + 1] = val;                       // G
+                watermark_data_[index + 2] = val;                       // B
+                watermark_data_[index + 3] = 180;                       // A
+            }
+        }
+    }
+    
+    LOGI(TAG, "Test watermark created: %dx%d", watermark_width_, watermark_height_);
+    return true;
+}
+
+// 创建水印纹理
+bool VideoRender::createWatermarkTexture() {
+    if (!watermark_data_) {
+        LOGE(TAG, "No watermark data available");
+        return false;
+    }
+    
+    // 确保OpenGL上下文是活跃的
+    if (egl_context_ == EGL_NO_CONTEXT || egl_display_ == EGL_NO_DISPLAY) {
+        LOGE(TAG, "OpenGL context not available for watermark texture creation");
+        return false;
+    }
+    
+    // 确保当前上下文是活跃的
+    if (!eglMakeCurrent(egl_display_, egl_surface_, egl_surface_, egl_context_)) {
+        LOGE(TAG, "Failed to make OpenGL context current for watermark");
+        return false;
+    }
+    
+    LOGI(TAG, "Creating watermark texture with OpenGL context active");
+    
+    // 创建水印着色器程序
+    watermark_vertex_shader_ = compileShader(GL_VERTEX_SHADER, watermark_vertex_shader_source_);
+    if (watermark_vertex_shader_ == 0) {
+        LOGE(TAG, "Failed to compile watermark vertex shader");
+        return false;
+    }
+    
+    watermark_fragment_shader_ = compileShader(GL_FRAGMENT_SHADER, watermark_fragment_shader_source_);
+    if (watermark_fragment_shader_ == 0) {
+        LOGE(TAG, "Failed to compile watermark fragment shader");
+        return false;
+    }
+    
+    watermark_shader_program_ = linkProgram(watermark_vertex_shader_, watermark_fragment_shader_);
+    if (watermark_shader_program_ == 0) {
+        LOGE(TAG, "Failed to link watermark shader program");
+        return false;
+    }
+    
+    // 获取着色器变量位置
+    watermark_position_location_ = glGetAttribLocation(watermark_shader_program_, "a_position");
+    watermark_texcoord_location_ = glGetAttribLocation(watermark_shader_program_, "a_texcoord");
+    watermark_texture_location_ = glGetUniformLocation(watermark_shader_program_, "watermark_texture");
+    watermark_alpha_location_ = glGetUniformLocation(watermark_shader_program_, "alpha");
+    
+    if (watermark_position_location_ == -1 || watermark_texcoord_location_ == -1 || 
+        watermark_texture_location_ == -1 || watermark_alpha_location_ == -1) {
+        LOGE(TAG, "Failed to get watermark shader variable locations");
+        return false;
+    }
+    
+    // 创建水印纹理
+    glGenTextures(1, &watermark_texture_);
+    glBindTexture(GL_TEXTURE_2D, watermark_texture_);
+    
+    // 设置纹理参数
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    
+    // 上传纹理数据
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, watermark_width_, watermark_height_,
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, watermark_data_);
+    
+    if (!checkGLError("Create watermark texture")) {
+        return false;
+    }
+    
+    // 创建水印顶点数据
+    float watermark_size = watermark_scale_ * 0.5f; // 缩放因子
+    float watermark_x = (watermark_x_ - 0.5f) * 2.0f; // 转换到OpenGL坐标系
+    float watermark_y = (0.5f - watermark_y_) * 2.0f; // 转换到OpenGL坐标系并翻转Y轴
+    
+    const float watermark_vertices[] = {
+        // 位置                                    纹理坐标
+        watermark_x - watermark_size, watermark_y - watermark_size,  0.0f, 1.0f,  // 左下
+        watermark_x + watermark_size, watermark_y - watermark_size,  1.0f, 1.0f,  // 右下
+        watermark_x - watermark_size, watermark_y + watermark_size,  0.0f, 0.0f,  // 左上
+        watermark_x + watermark_size, watermark_y + watermark_size,  1.0f, 0.0f   // 右上
+    };
+    
+    // 创建水印顶点缓冲对象
+    glGenBuffers(1, &watermark_vbo_);
+    glBindBuffer(GL_ARRAY_BUFFER, watermark_vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(watermark_vertices), watermark_vertices, GL_STATIC_DRAW);
+    
+    if (!checkGLError("Create watermark VBO")) {
+        return false;
+    }
+    
+    LOGI(TAG, "Watermark texture created successfully");
+    return true;
+}
+
+// 渲染水印
+bool VideoRender::renderWatermark() {
+    if (!watermark_enabled_ || watermark_shader_program_ == 0 || watermark_texture_ == 0) {
+        return false;
+    }
+    
+    // 启用混合
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    
+    // 使用水印着色器程序
+    glUseProgram(watermark_shader_program_);
+    
+    // 绑定水印纹理
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, watermark_texture_);
+    glUniform1i(watermark_texture_location_, 3);
+    
+    // 设置透明度
+    glUniform1f(watermark_alpha_location_, watermark_alpha_);
+    
+    // 绑定顶点数据
+    glBindBuffer(GL_ARRAY_BUFFER, watermark_vbo_);
+    glVertexAttribPointer(watermark_position_location_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(watermark_position_location_);
+    
+    glVertexAttribPointer(watermark_texcoord_location_, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), 
+                         (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(watermark_texcoord_location_);
+    
+    // 绘制水印
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    
+    // 禁用混合
+    glDisable(GL_BLEND);
+    
+    return checkGLError("Render watermark");
+}
+
+// 清理水印资源
+void VideoRender::cleanupWatermark() {
+    if (watermark_texture_ != 0) {
+        glDeleteTextures(1, &watermark_texture_);
+        watermark_texture_ = 0;
+    }
+    
+    if (watermark_vbo_ != 0) {
+        glDeleteBuffers(1, &watermark_vbo_);
+        watermark_vbo_ = 0;
+    }
+    
+    if (watermark_shader_program_ != 0) {
+        glDeleteProgram(watermark_shader_program_);
+        watermark_shader_program_ = 0;
+    }
+    
+    if (watermark_vertex_shader_ != 0) {
+        glDeleteShader(watermark_vertex_shader_);
+        watermark_vertex_shader_ = 0;
+    }
+    
+    if (watermark_fragment_shader_ != 0) {
+        glDeleteShader(watermark_fragment_shader_);
+        watermark_fragment_shader_ = 0;
+    }
+    
+    if (watermark_data_) {
+        delete[] watermark_data_;
+        watermark_data_ = nullptr;
+    }
+    
+    watermark_width_ = 0;
+    watermark_height_ = 0;
+    
+    LOGI(TAG, "Watermark resources cleaned up");
 }
 
 

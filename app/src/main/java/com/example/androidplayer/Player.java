@@ -89,6 +89,40 @@ public class Player {
     public void setSpeed(float speed) {
         nativeSetSpeed(speed);
     }
+    
+    /**
+     * 设置水印
+     * @param watermarkPath 水印图片路径
+     * @param x 水印X坐标（0.0-1.0，相对于视频宽度的比例）
+     * @param y 水印Y坐标（0.0-1.0，相对于视频高度的比例）
+     * @param scale 水印缩放比例（0.0-1.0）
+     * @param alpha 水印透明度（0.0-1.0）
+     * @return 0表示成功，负数表示失败
+     */
+    public int setWatermark(String watermarkPath, float x, float y, float scale, float alpha) {
+        Log.i("Player", "Setting watermark: " + watermarkPath + 
+              ", pos=(" + x + "," + y + "), scale=" + scale + ", alpha=" + alpha);
+        return nativeSetWatermark(watermarkPath, x, y, scale, alpha);
+    }
+    
+    /**
+     * 设置水印（使用默认参数）
+     * @param watermarkPath 水印图片路径
+     * @return 0表示成功，负数表示失败
+     */
+    public int setWatermark(String watermarkPath) {
+        return setWatermark(watermarkPath, 0.8f, 0.8f, 0.2f, 0.8f);
+    }
+    
+    /**
+     * 清除水印
+     * @return 0表示成功，负数表示失败
+     */
+    public int clearWatermark() {
+        Log.i("Player", "Clearing watermark");
+        return nativeClearWatermark();
+    }
+    
     private native int nativePlay(String file, Surface surface);
     private native void nativePause(boolean p);
     private native int nativeSeek(double position);
@@ -96,6 +130,8 @@ public class Player {
     private native int nativeSetSpeed(float speed);
     private native double nativeGetPosition();
     private native double nativeGetDuration();
+    private native int nativeSetWatermark(String watermarkPath, float x, float y, float scale, float alpha);
+    private native int nativeClearWatermark();
 
     // 测试线程安全队列
     //public native void test();
