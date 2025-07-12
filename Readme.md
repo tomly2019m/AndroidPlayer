@@ -2,6 +2,10 @@
 
 ### day3
 
+#### 整体架构
+
+![0CAFE3D65D9070F87B99B8E2E2906A25](Readme.assets/0CAFE3D65D9070F87B99B8E2E2906A25.png)
+
 #### 环形缓冲区
 
 **为什么需要环形缓冲区**
@@ -10,29 +14,344 @@
 
 **设计思路**
 
-以数据量作为最小单位 使用两个指针（读指针和写指针）来维护整个数据结构。
+以**字节作为最小单位** 使用两个指针（读指针 `read_pos_`和写指针 `write_pos_`）来维护整个数据结构。
 
 读指针表示下一个可读的数据的位置
 
 写指针表示下一个可写的数据的位置
 
-
-
 当写到最后的时候，使用模运算来形成一个循环。
+
+对于读操作：
+* 如果读指针和写指针相等 则表示缓冲区为空，否则读取`read_pos_ + size`范围内的数据，并更新`read_pos_ = (read_pos_ + size) % capacity_` 使用模运算是为了形成一个循环 同时防止读指针越界
+
+对于写操作：
+* 如果写指针和读指针相差1 则表示缓冲区已满，否则写入`write_pos_ + size`范围内的数据，并更新`write_pos_ = (write_pos_ + size) % capacity_` 使用模运算是为了形成一个循环 同时防止写指针越界
+
+**线程安全**
+
+考虑到有两个线程会同时访问这个给环形缓冲区，因此对于相关修改操作使用互斥锁保证线程安全
+
+
+#### 音频解码器的设计和实现
+
+AudioDecoder采用**独立线程+消费者模式+环形缓冲队列**的设计，负责将音频数据包解码为标准PCM格式：
+
+##### 核心架构
+
+```
+外部AudioPacketQueue → AudioDecoder Thread → PCM帧 → 环形缓冲队列 → AAudio回调播放
+                    (消费者)              (生产者)                  (实时播放)
+```
+
+##### 关键设计特性
+
+**1. PCM帧数据结构**
+
+```cpp
+struct PCMFrame {
+    uint8_t* data;              // PCM数据缓冲区
+    int data_size;              // 数据大小（字节）
+    int sample_rate;            // 采样率
+    int channels;               // 声道数
+    int samples_per_channel;    // 每声道采样数
+    AVSampleFormat sample_format; // 采样格式（S16）
+    int64_t pts;                // 时间戳
+};
+```
+
+**2. 环形缓冲队列策略**
+
+与传统队列不同，音频解码器使用环形缓冲区来处理PCM数据，原因是：
+
+- **采样粒度差异**：解码出来的PCM帧包含任意数量的采样点（如900或1000个点）
+- **播放需求不同**：音频渲染线程每次可能只需要特定数量的采样点（如850个点）
+- **灵活读写**：环形缓冲区支持任意大小的读取和写入操作
+
+**3. 音频重采样处理**
+
+```cpp
+// 使用libswresample进行格式转换
+SwrContext* swr_context_;
+
+// 转换为目标PCM格式
+int converted_samples = swr_convert(swr_context_, &pcm_buffer_, out_samples,
+                                   (const uint8_t**)src_frame->data, src_frame->nb_samples);
+
+// 输出到环形缓冲区
+PCMFrame pcm_frame;
+pcm_frame.data = pcm_buffer_;
+pcm_frame.data_size = data_size;
+pcm_frame.sample_rate = target_sample_rate_;
+pcm_frame.channels = target_channels_;
+pcm_frame.samples_per_channel = converted_samples;
+```
+
+**4. 环形缓冲区写入**
+
+```cpp
+// PCM帧回调 - 写入环形缓冲区
+void Player::onPCMFrame(const AudioDecoder::PCMFrame& frame) {
+    if (audioCircularBuffer && frame.data && frame.data_size > 0) {
+        size_t written = audioCircularBuffer->write(frame.data, frame.data_size);
+        if (written < frame.data_size) {
+            // 缓冲区满，丢弃部分数据
+            LOGW(TAG, "Audio buffer overflow, discarded %zu bytes", 
+                 frame.data_size - written);
+        }
+    }
+}
+```
+
+**5. AAudio回调读取**
+
+```cpp
+// 从环形缓冲区读取音频数据用于播放
+size_t bytes_read = player->readPCMDataFromBuffer(audioData, adjusted_bytes);
+
+// 精确更新音频播放位置
+double frames_played = static_cast<double>(bytes_read) / (channels * 2);
+double time_increment = frames_played / static_cast<double>(sample_rate);
+player->audio_playback_position_ = player->audio_playback_position_.load() + time_increment;
+```
 
 #### 音视频同步
 
+##### 核心设计思路
 
+本项目采用**音频为主时钟的同步策略**，通过精确的时间控制和缓冲区管理实现稳定的音视频同步播放。
 
+##### 实现架构
 
+```
+音频时钟(主时钟) ← 音频播放位置 ← AAudio回调精确更新
+      ↓
+视频同步判断 ← 视频帧PTS ← 时间基转换
+      ↓
+帧丢弃/延迟策略 → 视频渲染
+```
 
+##### 关键技术实现
 
+**1. 音频主时钟策略**
+
+```cpp
+// 音频播放位置作为基准时钟
+std::atomic<double> audio_playback_position_;
+
+// 音频回调中精确更新时间
+double frames_played = static_cast<double>(bytes_read) / (channels * 2);
+double time_increment = frames_played / static_cast<double>(sample_rate);
+audio_playback_position_ = audio_playback_position_.load() + time_increment;
+```
+
+**2. 视频同步逻辑**
+
+```cpp
+// 计算音视频时间差
+double audio_time = audio_playback_position_.load();
+double video_frame_time = ptsToSeconds(decoderFrame->pts, video_time_base_);
+double sync_diff = video_frame_time - audio_time;
+
+// 同步策略
+if (sync_diff < -0.1) {
+    // 视频严重滞后，丢弃帧
+    freeYUVFrame(decoderFrame);
+    continue;
+} else if (sync_diff > 0.02) {
+    // 视频超前，适当延迟
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+}
+```
+
+**3. 时间基转换**
+
+```cpp
+// PTS转换为秒的高精度转换
+double ptsToSeconds(int64_t pts, AVRational time_base) {
+    if (pts == AV_NOPTS_VALUE || time_base.den == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(pts) * time_base.num / time_base.den;
+}
+```
+
+**4. 帧率控制**
+
+```cpp
+// 视频渲染器中的帧率控制
+if (frame_rate.num > 0 && frame_rate.den > 0) {
+    frame_duration_ms_ = (1000.0 * frame_rate.den) / frame_rate.num;
+}
+
+// 渲染时间控制
+if (target_seconds > elapsed_seconds) {
+    double wait_time = target_seconds - elapsed_seconds;
+    if (wait_time > 0 && wait_time < 0.1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+    }
+}
+```
+
+##### 环形缓冲区的作用
+
+音频解码出来的PCM帧并不是音频渲染的最小单位，环形缓冲区支持任意读取任意写入的操作，确保音频播放的连续性和时间精度。
 
 #### 给视频添加水印
 
+##### 核心设计思路
 
+基于**OpenGL ES渲染管道**实现高性能水印叠加，支持多种图片格式，具备智能缓存和透明度控制。
+
+##### 实现架构
+
+```
+图片文件 → stb_image加载 → 智能缓存 → OpenGL纹理 → 水印着色器 → 混合渲染
+                                   ↓
+                            位置/缩放/透明度参数控制
+```
+
+##### 关键技术实现
+
+**1. OpenGL ES水印渲染**
+
+```cpp
+// 水印着色器
+const char* watermark_vertex_shader_source_ = R"(
+attribute vec4 a_position;
+attribute vec2 a_texcoord;
+varying vec2 v_texcoord;
+void main() {
+    gl_Position = a_position;
+    v_texcoord = a_texcoord;
+}
+)";
+
+const char* watermark_fragment_shader_source_ = R"(
+precision mediump float;
+varying vec2 v_texcoord;
+uniform sampler2D watermark_texture;
+uniform float alpha;
+void main() {
+    vec4 texColor = texture2D(watermark_texture, v_texcoord);
+    gl_FragColor = vec4(texColor.rgb, texColor.a * alpha);
+}
+)";
+```
+
+**2. 智能图片缓存系统**
+
+```cpp
+// 线程安全的全局缓存
+static std::unordered_map<std::string, std::shared_ptr<ImageCache>> image_cache_map_;
+static std::mutex image_cache_mutex_;
+
+// 缓存管理
+std::shared_ptr<ImageCache> getImageFromCache(const std::string& path) {
+    std::lock_guard<std::mutex> lock(image_cache_mutex_);
+    auto it = image_cache_map_.find(path);
+    if (it != image_cache_map_.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+```
+
+**3. stb_image图片加载**
+
+```cpp
+// 支持多种图片格式，自动转换为RGBA
+unsigned char* image_data = stbi_load(path.c_str(), &width, &height, &channels, 4);
+if (!image_data) {
+    LOGE(TAG, "Failed to load watermark image: %s", stbi_failure_reason());
+    return false;
+}
+```
+
+**4. 渲染混合**
+
+```cpp
+// 启用透明度混合
+glEnable(GL_BLEND);
+glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+// 设置水印透明度
+glUniform1f(watermark_alpha_location_, watermark_alpha_);
+
+// 渲染水印到视频上
+glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+```
+
+##### 使用方式
+
+```java
+// Java层调用
+player.setWatermark("/sdcard/watermark.png", 0.8f, 0.8f, 0.2f, 0.8f);
+player.clearWatermark();
+```
+
+```cpp
+// C++层控制
+videoRender->setWatermark(watermark_path, x, y, scale, alpha);
+```
+
+**遇到的问题**
+
+代码中设置的是正方形水印
+
+```cpp
+    const float watermark_vertices[] = {
+        // 位置                                                                    纹理坐标
+        watermark_x - watermark_width, watermark_y - watermark_height,  0.0f, 1.0f,  // 左下
+        watermark_x + watermark_width, watermark_y - watermark_height,  1.0f, 1.0f,  // 右下
+        watermark_x - watermark_width, watermark_y + watermark_height,  0.0f, 0.0f,  // 左上
+        watermark_x + watermark_width, watermark_y + watermark_height,  1.0f, 0.0f   // 右上
+    };
+```
+
+但是绘制出来变成了`16:9`的水印
+
+![image-20250712153346030](Readme.assets/image-20250712153346030.png)
+
+**问题原因**
+
+似乎和openGL有关，如果是正方形的视频，水印就会变成正方形的，应该是openGL的坐标系会被视频拉伸？
+
+**解决方案**
+
+缩放宽和高，原视频是根据原视频的比例 相对应的放大或者缩小长宽
+
+```cpp
+// 根据视频宽高比调整水印尺寸，保持正方形 这里要除以2 因为是上下或者 左右两倍
+float video_aspect = (float)video_width_ / (float)video_height_ / 2.0f;
+float watermark_width = watermark_size;
+float watermark_height = watermark_size;
+
+if (video_aspect > 1.0f) {
+    // 视频较宽，需要增大水印的高度来补偿拉伸
+    watermark_height = watermark_size * video_aspect;
+} else {
+    // 视频较高，需要增大水印的宽度来补偿压缩
+    watermark_width = watermark_size / video_aspect;
+}
+
+const float watermark_vertices[] = {
+    // 位置                                                                    纹理坐标
+    watermark_x - watermark_width, watermark_y - watermark_height,  0.0f, 1.0f,  // 左下
+    watermark_x + watermark_width, watermark_y - watermark_height,  1.0f, 1.0f,  // 右下
+    watermark_x - watermark_width, watermark_y + watermark_height,  0.0f, 0.0f,  // 左上
+    watermark_x + watermark_width, watermark_y + watermark_height,  1.0f, 0.0f   // 右上
+};
+```
+
+解决后的效果
+
+![image-20250712155044136](Readme.assets/image-20250712155044136.png)
+
+可以看到目前水印渲染出来变成了正方形了
 
 #### 精确seek的实现
+
 
 ##### 核心思路
 
@@ -628,364 +947,7 @@ player stop时，先**暂停**，**清空所有缓冲队列**，然后在stop线
 2. 暂停功能 立即暂停 无延迟 
 3. 进度条拖动并跳转 点击跳转
 
----
 
-
-
-# 以下内容不在day2的要求范围内
-
----
-
-
-
-#### 解复用器音频扩展设计与实现
-
-##### 核心架构和流程
-
-```
-MediaFile → Demuxer Thread → Audio Packets → Queue Buffer → Decoder
-           (Producer)                        (Consumer)
-```
-
-##### 扩展背景
-
-在Day1中，基于实现的基础的解复用器(`Demuxer`)，但该版本只支持视频流的解复用处理。实际的媒体文件通常包含视频流和音频流，为了构建完整的媒体播放器，需要扩展解复用器以同时支持音频和视频流的处理。
-
-##### 设计目标
-
-- **双流支持**：同时处理视频和音频流
-- **对称设计**：音频处理逻辑与现有视频处理保持一致
-- **回调分发**：通过独立的回调函数分别处理音频和视频包
-
-##### 核心扩展内容
-
-**1. 头文件扩展 (`demuxer.h`)**
-
-在原有视频处理基础上，对称地添加了音频处理相关接口：
-
-```cpp
-class Demuxer {
-public:
-    // 新增音频包回调函数类型
-    using AudioPacketCallback = std::function<void(AVPacket*)>;
-    
-    // 新增音频相关公共方法
-    void setAudioPacketCallback(AudioPacketCallback callback);  // 设置音频包回调
-    int getAudioStreamIndex() const;                            // 获取音频流索引
-    AVCodecParameters* getAudioCodecParameters() const;        // 获取音频编解码器参数
-    bool hasAudioStream() const;                               // 检查是否有音频流
-    bool hasVideoStream() const;                               // 检查是否有视频流（新增便利方法）
-
-private:
-    // 新增音频相关私有方法
-    bool findAudioStream();                                    // 查找音频流
-    
-    // 新增成员变量
-    int audio_stream_index_;                                   // 音频流索引
-    AudioPacketCallback audio_packet_callback_;               // 音频包回调函数
-};
-```
-
-**2. 实现文件扩展 (`demuxer.cpp`)**
-
-**构造函数更新**：
-```cpp
-Demuxer::Demuxer()
-    : format_context_(nullptr)
-    , video_stream_index_(-1)
-    , audio_stream_index_(-1)                  // 新增音频流索引初始化
-    , state_(State::IDLE)
-    , should_stop_(false)
-    , should_pause_(false)
-    , video_packet_callback_(nullptr)
-    , audio_packet_callback_(nullptr) {        // 新增音频回调初始化
-    DEFAULT_LOGD("Demuxer created");
-}
-```
-
-**文件打开逻辑拓展**：
-
-```cpp
-bool Demuxer::openFile(const std::string& file_path) {
-    // ... 现有初始化代码 ...
-    
-    // 查找视频流（非强制）
-    if (!findVideoStream()) {
-        DEFAULT_LOGW("No video stream found in file");
-    }
-    
-    // 查找音频流（非强制）
-    if (!findAudioStream()) {
-        DEFAULT_LOGW("No audio stream found in file");
-    }
-    
-    // 至少需要一个有效流
-    if (video_stream_index_ == -1 && audio_stream_index_ == -1) {
-        DEFAULT_LOGE("No valid video or audio stream found in file");
-        setState(State::ERROR);
-        cleanup();
-        return false;
-    }
-    
-    return true;
-}
-```
-
-**音频流查找实现**：
-```cpp
-bool Demuxer::findAudioStream() {
-    audio_stream_index_ = -1;
-    
-    // 遍历所有流，找到音频流
-    for (unsigned int i = 0; i < format_context_->nb_streams; i++) {
-        if (format_context_->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            audio_stream_index_ = i;
-            break;
-        }
-    }
-    
-    if (audio_stream_index_ == -1) {
-        DEFAULT_LOGW("No audio stream found in file");
-        return false;
-    }
-    
-    // 输出音频流信息
-    AVStream* audio_stream = format_context_->streams[audio_stream_index_];
-    DEFAULT_LOGI("Found audio stream at index %d", audio_stream_index_);
-    DEFAULT_LOGI("Audio codec: %s", avcodec_get_name(audio_stream->codecpar->codec_id));
-    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
-    DEFAULT_LOGI("Audio sample rate: %d", audio_stream->codecpar->sample_rate);
-    
-    return true;
-}
-```
-
-**解复用线程拓展**：
-
-```cpp
-void Demuxer::demuxerThreadFunc() {
-    // ... 现有线程逻辑 ...
-    
-    // 处理视频包和音频包
-    if (packet->stream_index == video_stream_index_) {
-        // 处理视频包
-        if (video_packet_callback_) {
-            video_packet_callback_(packet);
-        }
-        DEFAULT_LOGD("Read video packet: pts=%lld, dts=%lld, size=%d",
-             packet->pts, packet->dts, packet->size);
-             
-    } else if (packet->stream_index == audio_stream_index_) {
-        // 处理音频包
-        if (audio_packet_callback_) {
-            audio_packet_callback_(packet);
-        }
-        DEFAULT_LOGD("Read audio packet: pts=%lld, dts=%lld, size=%d",
-             packet->pts, packet->dts, packet->size);
-    }
-    
-    // ... 其余处理逻辑 ...
-}
-```
-
-**对称的使用模式**
-
-```cpp
-// 设置回调函数
-demuxer->setVideoPacketCallback([this](AVPacket* packet) {
-    videoQueue->enqueue(packet);  // 视频包进入视频队列
-});
-
-demuxer->setAudioPacketCallback([this](AVPacket* packet) {
-    audioQueue->enqueue(packet);  // 音频包进入音频队列
-});
-```
-
-##### 使用示例
-
-```cpp
-// 创建解复用器
-auto demuxer = std::make_unique<Demuxer>();
-
-// 打开包含音频和视频的媒体文件
-if (!demuxer->openFile("/sdcard/movie.mp4")) {
-    LOGE("Failed to open media file");
-    return;
-}
-
-// 设置双路回调
-demuxer->setVideoPacketCallback([&](AVPacket* packet) {
-    LOGD("Received video packet, size: %d", packet->size);
-    // 处理视频包...
-});
-
-demuxer->setAudioPacketCallback([&](AVPacket* packet) {
-    LOGD("Received audio packet, size: %d", packet->size);
-    // 处理音频包...
-});
-
-// 启动解复用
-demuxer->start();
-
-// 输出流信息
-LOGI("Video stream: %s", demuxer->hasVideoStream() ? "Yes" : "No");
-LOGI("Audio stream: %s", demuxer->hasAudioStream() ? "Yes" : "No");
-LOGI("Duration: %lld ms", demuxer->getDurationMs());
-```
-
-#### 音频解码器的设计和实现
-
-##### 设计概述
-
-基于视频解码器(`VideoDecoder`)的经验，设计并实现了对称的音频解码器(`AudioDecoder`)。音频解码器采用**独立线程+消费者模式+PCM输出**的设计，负责将音频数据包解码为标准PCM格式。
-
-##### 核心架构
-
-```
-外部AudioPacketQueue → AudioDecoder Thread → PCM Frames → 音频渲染器
-                    (消费者)             (生产者)
-```
-
-##### 关键设计特性
-
-**1. PCM帧数据结构**
-```cpp
-struct PCMFrame {
-    uint8_t* data;              // PCM数据缓冲区
-    int data_size;              // 数据大小（字节）
-    int sample_rate;            // 采样率
-    int channels;               // 声道数
-    int samples_per_channel;    // 每声道采样数
-    AVSampleFormat sample_format; // 采样格式
-    int64_t pts;                // 时间戳
-};
-```
-
-**2. 回调函数设计**
-```cpp
-// PCM帧输出回调（输出给音频渲染器）
-using PCMFrameCallback = std::function<void(const PCMFrame&)>;
-
-// 数据包获取回调（从外部队列获取packet）
-using PacketGetCallback = std::function<bool(AVPacket**)>;
-```
-
-**3. 初始化接口**
-```cpp
-bool init(AVCodecParameters* codecpar, 
-          int target_sample_rate = 0,      // 目标采样率
-          int target_channels = 0,         // 目标声道数  
-          AVSampleFormat target_sample_format = AV_SAMPLE_FMT_S16);
-```
-
-##### 核心实现要点
-
-**1. 音频重采样处理**
-- 使用`libswresample`进行格式转换和重采样
-- 支持任意输入格式转换为目标PCM格式
-- 自动处理采样率、声道数、采样格式的转换
-
-**2. 线程安全设计**
-```cpp
-void decoderThreadFunc() {
-    while (!should_stop_) {
-        // 处理暂停状态
-        if (should_pause_) {
-            std::unique_lock<std::mutex> lock(state_mutex_);
-            pause_cv_.wait(lock, [this] { return !should_pause_ || should_stop_; });
-        }
-        
-        // 从队列获取音频包
-        if (getPacketFromQueue(&packet)) {
-            decodePacket(packet);  // 解码并输出PCM
-        }
-    }
-}
-```
-
-**3. PCM格式转换流程**
-```cpp
-bool convertToPCM(AVFrame* src_frame) {
-    // 计算输出采样数
-    int out_samples = av_rescale_rnd(
-        swr_get_delay(swr_context_, src_frame->sample_rate) + src_frame->nb_samples,
-        target_sample_rate_, src_frame->sample_rate, AV_ROUND_UP);
-    
-    // 执行重采样
-    int converted_samples = swr_convert(swr_context_, &pcm_buffer_, out_samples,
-                                       (const uint8_t**)src_frame->data, src_frame->nb_samples);
-    
-    // 输出PCM帧
-    if (converted_samples > 0 && pcm_frame_callback_) {
-        PCMFrame pcm_frame;
-        pcm_frame.data = pcm_buffer_;
-        pcm_frame.data_size = /* 计算数据大小 */;
-        pcm_frame.sample_rate = target_sample_rate_;
-        pcm_frame.channels = target_channels_;
-        pcm_frame.samples_per_channel = converted_samples;
-        pcm_frame.pts = src_frame->pts;
-        
-        pcm_frame_callback_(pcm_frame);
-    }
-}
-```
-
-##### 使用示例
-
-```cpp
-// 创建音频解码器
-auto audioDecoder = std::make_unique<AudioDecoder>();
-
-// 初始化解码器（输出44.1kHz立体声16bit PCM）
-if (!audioDecoder->init(audio_codecpar, 44100, 2, AV_SAMPLE_FMT_S16)) {
-    LOGE("Failed to initialize audio decoder");
-    return;
-}
-
-// 设置音频包获取回调
-audioDecoder->setPacketGetCallback([&](AVPacket** packet) -> bool {
-    return audioPacketQueue->tryDequeue(*packet);
-});
-
-// 设置PCM帧输出回调
-audioDecoder->setPCMFrameCallback([&](const PCMFrame& frame) {
-    // 将PCM数据发送给音频渲染器
-    audioRenderer->render(frame.data, frame.data_size);
-});
-
-// 启动解码线程
-audioDecoder->start();
-```
-
-##### 与视频解码器的对比
-
-| 特性 | VideoDecoder | AudioDecoder |
-|------|--------------|--------------|
-| 输出格式 | YUV420P帧 | PCM音频帧 |
-| 转换库 | libswscale | libswresample |
-| 关键参数 | 宽度/高度 | 采样率/声道数 |
-| 数据结构 | YUVFrame | PCMFrame |
-| 转换目标 | 统一视频格式 | 统一音频格式 |
-
-通过对称的设计，音频解码器与视频解码器具有一致的接口和生命周期管理，方便管理和调用。
-
-#### 遇到的问题
-
-```sh
-C:\Users\Administrator\AppData\Local\Android\Sdk\ndk\25.1.8937393\toolchains\llvm\prebuilt\windows-x86_64\bin\clang++.exe --target=x86_64-none-linux-android26 --sysroot=C:/Users/Administrator/AppData/Local/Android/Sdk/ndk/25.1.8937393/toolchains/llvm/prebuilt/windows-x86_64/sysroot -Dandroidplayer_EXPORTS -IC:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -fno-limit-debug-info  -fPIC -MD -MT CMakeFiles/androidplayer.dir/src/demuxer/demuxer.cpp.o -MF CMakeFiles\androidplayer.dir\src\demuxer\demuxer.cpp.o.d -o CMakeFiles/androidplayer.dir/src/demuxer/demuxer.cpp.o -c C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/src/demuxer/demuxer.cpp
-
-C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/src/demuxer/demuxer.cpp:384:64: error: no member named 'ch_layout' in 'AVCodecParameters'
-    DEFAULT_LOGI("Audio channels: %d", audio_stream->codecpar->ch_layout.nb_channels);
-                                       ~~~~~~~~~~~~~~~~~~~~~~  ^
-C:/Users/Administrator/AndroidStudioProjects/androidplayer/androidplayer/app/src/main/cpp/include/log.h:17:78: note: expanded from macro 'DEFAULT_LOGI'
-#define DEFAULT_LOGI(...) __android_log_print(ANDROID_LOG_INFO, DEFAULT_TAG, __VA_ARGS__)
-```
-
-查了一下发现是FFmpeg版本问题，在较老的FFmpeg版本中，音频声道信息通过`channels`字段访问，而不是`ch_layout.nb_channels`。
-
-解决方案：
-
-将所有的`ch_layout.nb_channels`调用替换成`channels`。
 
 ### day1
 

@@ -983,7 +983,6 @@ void VideoRender::clearWatermark() {
     LOGI(TAG, "Clearing watermark");
     watermark_enabled_ = false;
     cleanupWatermark();
-    // 注意：我们不清理全局图片缓存，因为其他实例可能还在使用
 }
 
 // 是否启用水印
@@ -1113,12 +1112,25 @@ bool VideoRender::createWatermarkTexture() {
     float watermark_x = (watermark_x_ - 0.5f) * 2.0f; // 转换到OpenGL坐标系
     float watermark_y = (0.5f - watermark_y_) * 2.0f; // 转换到OpenGL坐标系并翻转Y轴
     
+    // 根据视频宽高比调整水印尺寸，保持正方形
+    float video_aspect = (float)video_width_ / (float)video_height_ / 2.0f;
+    float watermark_width = watermark_size;
+    float watermark_height = watermark_size;
+    
+    if (video_aspect > 1.0f) {
+        // 视频较宽，需要增大水印的高度来补偿拉伸
+        watermark_height = watermark_size * video_aspect;
+    } else {
+        // 视频较高，需要增大水印的宽度来补偿压缩
+        watermark_width = watermark_size / video_aspect;
+    }
+    
     const float watermark_vertices[] = {
-        // 位置                                    纹理坐标
-        watermark_x - watermark_size, watermark_y - watermark_size,  0.0f, 1.0f,  // 左下
-        watermark_x + watermark_size, watermark_y - watermark_size,  1.0f, 1.0f,  // 右下
-        watermark_x - watermark_size, watermark_y + watermark_size,  0.0f, 0.0f,  // 左上
-        watermark_x + watermark_size, watermark_y + watermark_size,  1.0f, 0.0f   // 右上
+        // 位置                                                                    纹理坐标
+        watermark_x - watermark_width, watermark_y - watermark_height,  0.0f, 1.0f,  // 左下
+        watermark_x + watermark_width, watermark_y - watermark_height,  1.0f, 1.0f,  // 右下
+        watermark_x - watermark_width, watermark_y + watermark_height,  0.0f, 0.0f,  // 左上
+        watermark_x + watermark_width, watermark_y + watermark_height,  1.0f, 0.0f   // 右上
     };
     
     // 创建水印顶点缓冲对象

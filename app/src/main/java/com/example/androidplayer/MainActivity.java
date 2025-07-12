@@ -14,6 +14,7 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.widget.Button;
 import android.widget.SeekBar;
 
@@ -177,6 +178,7 @@ public class MainActivity extends AppCompatActivity {
 
         Button speed = findViewById(R.id.button3);
         speed.setText("1x");
+        speed.setVisibility(View.INVISIBLE);
         speed.setOnClickListener(v -> {
             switch (speed.getText().toString()) {
                 case "2x":
@@ -206,7 +208,7 @@ public class MainActivity extends AppCompatActivity {
             String watermarkPath = "/sdcard/fingerprint.png";
             
             // 设置水印在右下角，缩放为20%，透明度80%
-            int result = player.setWatermark(watermarkPath, 0.8f, 0.8f, 0.5f, 0.8f);
+            int result = player.setWatermark(watermarkPath, 0.8f, 0.8f, 0.5f, 0.3f);
             
             if (result == 0) {
                 Log.i(TAG, "Watermark set successfully");
