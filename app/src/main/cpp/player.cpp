@@ -16,7 +16,7 @@ extern "C" {
 // 构造函数
 Player::Player() : currentState(IDLE), nativeSurface(nullptr), 
                    javaVM(nullptr), duration(0.0), currentPosition(0.0),
-                   volume_(1.0f), playback_speed_(1.0f), yuvFilePath("/sdcard/test-tlp.yuv"),
+                   volume_(1.0f), playback_speed_(1.0f),
                    master_clock_(0.0), video_clock_(0.0), audio_clock_(0.0),
                    sync_initialized_(false), audio_delay_compensation_(0.0), 
                    audio_playback_position_(0.0), preferred_audio_sample_rate_(0),
@@ -1058,52 +1058,6 @@ size_t Player::readPCMDataFromBuffer(void* data, size_t size) {
     return audioCircularBuffer->read(data, size);
 }
 
-// 初始化YUV输出文件
-bool Player::initYUVFile() {
-    yuvFile.open(yuvFilePath, std::ios::binary | std::ios::out | std::ios::trunc);
-    if (!yuvFile.is_open()) {
-        LOGE(TAG, "Failed to open YUV output file: %s", yuvFilePath.c_str());
-        return false;
-    }
-    
-    LOGI(TAG, "YUV output file opened: %s", yuvFilePath.c_str());
-    return true;
-}
-
-// 写入YUV帧到文件
-void Player::writeYUVFrame(const VideoDecoder::YUVFrame& frame) {
-    if (!yuvFile.is_open()) {
-        return;
-    }
-    
-    // 写入Y分量
-    for (int i = 0; i < frame.height; i++) {
-        yuvFile.write(reinterpret_cast<const char*>(frame.y_data + i * frame.y_linesize), frame.width);
-    }
-    
-    // 写入U分量 (YUV420P格式，U和V的尺寸是Y的1/4)
-    int uv_width = frame.width / 2;
-    int uv_height = frame.height / 2;
-    for (int i = 0; i < uv_height; i++) {
-        yuvFile.write(reinterpret_cast<const char*>(frame.u_data + i * frame.u_linesize), uv_width);
-    }
-    
-    // 写入V分量
-    for (int i = 0; i < uv_height; i++) {
-        yuvFile.write(reinterpret_cast<const char*>(frame.v_data + i * frame.v_linesize), uv_width);
-    }
-    
-    // 刷新文件缓冲区
-    yuvFile.flush();
-    
-    // 每100帧输出一次日志
-    static int frameCount = 0;
-    frameCount++;
-    if (frameCount % 100 == 0) {
-        LOGI(TAG, "Written %d frames to YUV file", frameCount);
-    }
-}
-
 // 清理资源
 void Player::cleanup() {
     // 清理视频组件
@@ -1184,8 +1138,7 @@ bool Player::getYUVFrameFromQueue(VideoRender::YUVFrame** frame) {
         double sync_diff = video_frame_time - audio_time + 0.1 + frame_duration;
         LOGD("sync_diff", "%lf", sync_diff);
         
-        // 音频为主时钟的同步策略（简化版本，VideoRender负责视频自身时间同步）：
-        
+
         // 1. 如果视频帧太晚（落后音频超过100ms），丢弃该帧
         if (sync_diff < -0.1) {
             LOGD(TAG, "Dropping very late video frame: V=%.3f A=%.3f diff=%.3f", 
@@ -1238,7 +1191,6 @@ void Player::putYUVFrameToQueue(VideoDecoder::YUVFrame* frame) {
     }
 }
 
-// PCM帧队列相关方法已被环形缓冲区替代
 
 // 复制YUV帧
 VideoDecoder::YUVFrame* Player::copyYUVFrame(const VideoDecoder::YUVFrame& srcFrame) {
@@ -1469,50 +1421,6 @@ int Player::audioCallback(AAudioStream* stream, void* userData, void* audioData,
     return 0; // 继续播放
 }
 
-// 音量控制方法
-void Player::setVolume(float volume) {
-    volume_ = std::max(0.0f, std::min(1.0f, volume));
-    LOGI(TAG, "Volume set to: %.2f", volume_);
-}
-
-float Player::getVolume() const {
-    return volume_;
-}
-
-// 设置音频延迟补偿
-void Player::setAudioDelayCompensation(double delay_seconds) {
-    audio_delay_compensation_ = delay_seconds;
-    LOGI(TAG, "Audio delay compensation set to: %.3f seconds", delay_seconds);
-}
-
-// 获取音频延迟补偿
-double Player::getAudioDelayCompensation() const {
-    return audio_delay_compensation_;
-}
-
-// 设置音频采样率
-void Player::setAudioSampleRate(int sample_rate) {
-    if (sample_rate < 0) {
-        LOGW(TAG, "Invalid sample rate: %d, using 0 (auto)", sample_rate);
-        sample_rate = 0;
-    }
-    
-    preferred_audio_sample_rate_ = sample_rate;
-    LOGI(TAG, "Preferred audio sample rate set to: %d (%s)", 
-         sample_rate, sample_rate == 0 ? "auto" : "Hz");
-}
-
-// 获取当前音频采样率
-int Player::getAudioSampleRate() const {
-    return current_audio_sample_rate_;
-}
-
-// 获取原始音频采样率
-int Player::getOriginalAudioSampleRate() const {
-    return original_audio_sample_rate_;
-}
-
-// 音视频同步方法实现
 
 // 初始化同步
 void Player::initializeSync() {
@@ -1546,7 +1454,7 @@ double Player::ptsToSeconds(int64_t pts, AVRational time_base) {
 }
 
 // 获取视频帧间隔（秒）
-double Player::getVideoFrameDuration() {
+double Player::getVideoFrameDuration() const {
     if (video_frame_rate_.num > 0 && video_frame_rate_.den > 0) {
         // 帧间隔 = 1 / 帧率
         return static_cast<double>(video_frame_rate_.den) / video_frame_rate_.num;
@@ -1598,80 +1506,6 @@ void Player::updateAudioClockFromPlayback(double playback_position) {
     audio_clock_ = playback_position;
 }
 
-// 获取音视频时间差
-double Player::getClockDiff() {
-    if (!sync_initialized_) return 0.0;
-    
-    // 返回音频时钟与视频时钟的差值
-    // 正值表示音频超前，负值表示音频滞后
-    return audio_clock_.load() - video_clock_.load();
-}
-
-// 是否应该丢弃视频帧（基于音频主时钟）
-bool Player::shouldDropVideoFrame(int64_t video_pts) {
-    if (!sync_initialized_) return false;
-    
-    double video_time = ptsToSeconds(video_pts, video_time_base_);
-    double audio_time = audio_playback_position_.load();  // 使用音频播放位置作为基准
-    
-    // 如果视频滞后音频超过150ms，丢弃该帧
-    double sync_diff = video_time - audio_time;
-    if (sync_diff < -0.15) {
-        LOGD(TAG, "Should drop video frame: V=%.3f A=%.3f diff=%.3f", 
-             video_time, audio_time, sync_diff);
-        return true;
-    }
-    
-    return false;
-}
-
-// 视频同步到音频（音频为主时钟）
-void Player::syncVideoToAudio() {
-    // 在音频为主时钟的策略中，同步主要在getYUVFrameFromQueue中实现
-    // 这里可以进行一些全局的同步调整
-    
-    if (!sync_initialized_) return;
-    
-    double audio_time = audio_playback_position_.load();
-    double video_time = video_clock_.load();
-    
-    // 计算音视频时间差
-    double sync_diff = video_time - audio_time;
-    
-    // 如果视频严重落后，可以考虑清空部分视频帧队列
-    if (sync_diff < -0.2 && yuvFrameQueue) {
-        // 清空一些过时的视频帧
-        VideoDecoder::YUVFrame* frame = nullptr;
-        int dropped_count = 0;
-        while (dropped_count < 3 && yuvFrameQueue->tryDequeue(frame)) {
-            if (frame) {
-                freeYUVFrame(frame);
-                dropped_count++;
-            }
-        }
-        if (dropped_count > 0) {
-            LOGD(TAG, "Sync adjustment: dropped %d old video frames", dropped_count);
-        }
-    }
-}
-
-// 获取视频帧的目标显示时间
-double Player::getVideoFrameTargetTime(int64_t pts) {
-    return ptsToSeconds(pts, video_time_base_);
-}
-
-// 检查是否应该立即渲染视频帧
-bool Player::shouldRenderVideoFrameNow(int64_t pts) {
-    if (!sync_initialized_) return true;
-    
-    double frame_time = getVideoFrameTargetTime(pts);
-    double audio_time = audio_playback_position_.load();
-    double sync_diff = frame_time - audio_time;
-    
-    // 如果帧时间与音频时间差异在合理范围内，立即渲染
-    return (sync_diff >= -0.08 && sync_diff <= 0.08);
-}
-
 // 水印相关方法实现
 
 // 设置水印
@@ -1717,15 +1551,6 @@ int Player::clearWatermark() {
     return 0;
 }
 
-// 检查水印是否启用
-bool Player::isWatermarkEnabled() const {
-    if (!videoRender) {
-        return false;
-    }
-    
-    return videoRender->isWatermarkEnabled();
-}
-
 // 播放速度控制方法实现
 
 // 设置播放速度
@@ -1750,14 +1575,4 @@ int Player::setSpeed(float speed) {
     LOGI(TAG, "Playback speed set successfully to: %.2fx", speed);
     return 0;
 }
-
-// 获取当前播放速度
-float Player::getSpeed() const {
-    return playback_speed_.load();
-}
-
-
-
-
-
 

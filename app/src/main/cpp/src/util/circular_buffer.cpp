@@ -95,7 +95,7 @@ size_t CircularBuffer::writeInternal(const void* data, size_t size) {
         return 0;
     }
     
-    const uint8_t* src = static_cast<const uint8_t*>(data);
+    const auto* src = static_cast<const uint8_t*>(data);
     size_t written = 0;
     
     while (written < bytes_to_write) {
@@ -135,7 +135,7 @@ size_t CircularBuffer::readInternal(void* data, size_t size) {
         return 0;
     }
     
-    uint8_t* dest = static_cast<uint8_t*>(data);
+    auto* dest = static_cast<uint8_t*>(data);
     size_t read_bytes = 0;
     
     while (read_bytes < bytes_to_read) {

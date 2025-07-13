@@ -272,34 +272,6 @@ int VideoDecoder::getHeight() const {
     return 0;
 }
 
-// 获取目标宽度
-int VideoDecoder::getTargetWidth() const {
-    return target_width_;
-}
-
-// 获取目标高度
-int VideoDecoder::getTargetHeight() const {
-    return target_height_;
-}
-
-// 获取像素格式
-AVPixelFormat VideoDecoder::getPixelFormat() const {
-    if (codec_context_) {
-        return codec_context_->pix_fmt;
-    }
-    return AV_PIX_FMT_NONE;
-}
-
-// 获取已解码帧数
-int64_t VideoDecoder::getDecodedFrameCount() const {
-    return decoded_frame_count_;
-}
-
-// 获取丢弃帧数
-int64_t VideoDecoder::getDroppedFrameCount() const {
-    return dropped_frame_count_;
-}
-
 // 解码线程主函数
 void VideoDecoder::decoderThreadFunc() {
     LOGI(TAG, "Decoder thread started");
