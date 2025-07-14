@@ -69,6 +69,26 @@ public class Player {
             throw new RuntimeException("Seek failed with error code: " + result);
         }
     }
+    public void seekPreview(double position) {
+        // 设置Seeking状态
+        PlayerState originalState = mState;
+        mState = PlayerState.Seeking;
+
+        int result = nativeSeekPreview(position);
+
+        if (result == 0) {
+            // Seek成功，恢复原状态（除非原来是End状态）
+            if (originalState != PlayerState.End) {
+                mState = originalState;
+            } else {
+                mState = PlayerState.Paused; // Seek后暂停
+            }
+        } else {
+            // Seek失败，恢复原状态
+            mState = originalState;
+            throw new RuntimeException("Seek failed with error code: " + result);
+        }
+    }
     public double getProgress() {
         // 如果播放器已停止，直接返回0
         if (mState == PlayerState.End || mState == PlayerState.None) {
@@ -85,6 +105,10 @@ public class Player {
     }
     public PlayerState getState() {
         return mState;
+    }
+    
+    public double getDuration() {
+        return duration;
     }
     /**
      * 设置播放速度
@@ -132,6 +156,7 @@ public class Player {
     private native int nativePlay(String file, Surface surface);
     private native void nativePause(boolean p);
     private native int nativeSeek(double position);
+    private native int nativeSeekPreview(double position);
     private native int nativeStop();
     private native int nativeSetSpeed(float speed);
     private native double nativeGetPosition();

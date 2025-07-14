@@ -1576,3 +1576,311 @@ int Player::setSpeed(float speed) {
     return 0;
 }
 
+
+// TODO 待解决的问题 如何一边播放一边seek预览
+int Player::seekPreview(double position) {
+    return 0;
+}
+
+// 生成缩略图
+bool Player::generateThumbnail(double timeStamp, const std::string& outputPath) {
+    LOGI(TAG, "Generating thumbnail at %.2fs to %s", timeStamp, outputPath.c_str());
+    
+    // 检查当前是否有数据源
+    if (dataSource.empty()) {
+        LOGE(TAG, "No data source set for thumbnail generation");
+        return false;
+    }
+    
+    // 直接使用FFmpeg API进行缩略图生成
+    
+    // 使用FFmpeg直接读取和解码帧
+    bool thumbnailGenerated = false;
+    int maxAttempts = 50; // 最多尝试50帧
+    int attempts = 0;
+    
+    // 获取格式上下文用于直接读取
+    AVFormatContext* formatContext = nullptr;
+    int ret = avformat_open_input(&formatContext, dataSource.c_str(), nullptr, nullptr);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to open input file for thumbnail: %s", dataSource.c_str());
+        return false;
+    }
+    
+    ret = avformat_find_stream_info(formatContext, nullptr);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to find stream info for thumbnail");
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    // 找到视频流
+    int videoStreamIndex = -1;
+    for (unsigned int i = 0; i < formatContext->nb_streams; i++) {
+        if (formatContext->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            videoStreamIndex = i;
+            break;
+        }
+    }
+    
+    if (videoStreamIndex == -1) {
+        LOGE(TAG, "No video stream found for thumbnail");
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    // 创建解码器
+    AVCodecParameters* codecpar = formatContext->streams[videoStreamIndex]->codecpar;
+    const AVCodec* codec = avcodec_find_decoder(codecpar->codec_id);
+    if (!codec) {
+        LOGE(TAG, "Failed to find decoder for thumbnail");
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    AVCodecContext* codecContext = avcodec_alloc_context3(codec);
+    if (!codecContext) {
+        LOGE(TAG, "Failed to allocate codec context for thumbnail");
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    ret = avcodec_parameters_to_context(codecContext, codecpar);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to copy codec parameters for thumbnail");
+        avcodec_free_context(&codecContext);
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    ret = avcodec_open2(codecContext, codec, nullptr);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to open codec for thumbnail");
+        avcodec_free_context(&codecContext);
+        avformat_close_input(&formatContext);
+        return false;
+    }
+    
+    // Seek到目标时间戳
+    AVRational timeBase = formatContext->streams[videoStreamIndex]->time_base;
+    int64_t seekTarget = av_rescale_q(timeStamp * AV_TIME_BASE, AV_TIME_BASE_Q, timeBase);
+    
+    ret = av_seek_frame(formatContext, videoStreamIndex, seekTarget, AVSEEK_FLAG_BACKWARD);
+    if (ret < 0) {
+        LOGW(TAG, "Failed to seek to timestamp %.2f, trying from beginning", timeStamp);
+        av_seek_frame(formatContext, videoStreamIndex, 0, AVSEEK_FLAG_BACKWARD);
+    }
+    
+    // 读取和解码帧
+    AVPacket* packet = av_packet_alloc();
+    while (attempts < maxAttempts && !thumbnailGenerated) {
+        ret = av_read_frame(formatContext, packet);
+        if (ret < 0) {
+            LOGW(TAG, "No more frames available");
+            break;
+        }
+        
+        // 只处理视频流的包
+        if (packet->stream_index != videoStreamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        
+        // 发送包到解码器
+        ret = avcodec_send_packet(codecContext, packet);
+        av_packet_unref(packet);
+        
+        if (ret < 0) {
+            LOGW(TAG, "Error sending packet to decoder: %d", ret);
+            attempts++;
+            continue;
+        }
+        
+        // 接收解码后的帧
+        AVFrame* frame = av_frame_alloc();
+        if (!frame) {
+            LOGE(TAG, "Failed to allocate frame");
+            break;
+        }
+        
+        ret = avcodec_receive_frame(codecContext, frame);
+        if (ret == 0) {
+            // 成功解码一帧，保存为JPEG
+            if (saveFrameAsJPEG(frame, outputPath)) {
+                LOGI(TAG, "Thumbnail generated successfully at %.2fs", timeStamp);
+                thumbnailGenerated = true;
+            } else {
+                LOGE(TAG, "Failed to save frame as JPEG");
+            }
+        } else if (ret == AVERROR(EAGAIN)) {
+            // 需要更多输入数据
+            LOGD(TAG, "Decoder needs more input data");
+        } else {
+            LOGW(TAG, "Error receiving frame from decoder: %d", ret);
+        }
+        
+        av_frame_free(&frame);
+        attempts++;
+    }
+    
+    // 清理资源
+    av_packet_free(&packet);
+    avcodec_free_context(&codecContext);
+    avformat_close_input(&formatContext);
+    
+    LOGI(TAG, "Thumbnail generation completed: %s (attempts: %d)", 
+         thumbnailGenerated ? "success" : "failed", attempts);
+    
+    return thumbnailGenerated;
+}
+
+// 保存帧为JPEG文件
+bool Player::saveFrameAsJPEG(AVFrame* frame, const std::string& outputPath) {
+    if (!frame || outputPath.empty()) {
+        LOGE(TAG, "Invalid parameters for saveFrameAsJPEG");
+        return false;
+    }
+    
+    // 创建输出格式上下文
+    AVFormatContext* formatContext = nullptr;
+    int ret = avformat_alloc_output_context2(&formatContext, nullptr, "mjpeg", outputPath.c_str());
+    if (ret < 0) {
+        LOGE(TAG, "Failed to allocate output format context");
+        return false;
+    }
+    
+    // 创建视频流
+    AVStream* stream = avformat_new_stream(formatContext, nullptr);
+    if (!stream) {
+        LOGE(TAG, "Failed to create output stream");
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 查找MJPEG编码器
+    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+    if (!codec) {
+        LOGE(TAG, "MJPEG encoder not found");
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 创建编码器上下文
+    AVCodecContext* codecContext = avcodec_alloc_context3(codec);
+    if (!codecContext) {
+        LOGE(TAG, "Failed to allocate codec context");
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 设置编码参数
+    codecContext->width = frame->width;
+    codecContext->height = frame->height;
+    codecContext->pix_fmt = AV_PIX_FMT_YUVJ420P; // MJPEG标准格式
+    codecContext->time_base = {1, 25}; // 帧率不重要，这里只是单帧
+    codecContext->codec_type = AVMEDIA_TYPE_VIDEO;
+    
+    // 打开编码器
+    ret = avcodec_open2(codecContext, codec, nullptr);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to open encoder");
+        avcodec_free_context(&codecContext);
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 复制编码器参数到流
+    ret = avcodec_parameters_from_context(stream->codecpar, codecContext);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to copy encoder parameters");
+        avcodec_close(codecContext);
+        avcodec_free_context(&codecContext);
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 打开输出文件
+    if (!(formatContext->oformat->flags & AVFMT_NOFILE)) {
+        ret = avio_open(&formatContext->pb, outputPath.c_str(), AVIO_FLAG_WRITE);
+        if (ret < 0) {
+            LOGE(TAG, "Failed to open output file: %s", outputPath.c_str());
+            avcodec_close(codecContext);
+            avcodec_free_context(&codecContext);
+            avformat_free_context(formatContext);
+            return false;
+        }
+    }
+    
+    // 写文件头
+    ret = avformat_write_header(formatContext, nullptr);
+    if (ret < 0) {
+        LOGE(TAG, "Failed to write header");
+        avio_closep(&formatContext->pb);
+        avcodec_close(codecContext);
+        avcodec_free_context(&codecContext);
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 转换像素格式（如果需要）
+    AVFrame* convertedFrame = nullptr;
+    if (frame->format != AV_PIX_FMT_YUVJ420P) {
+        // 需要格式转换，这里简化处理，直接使用原始帧
+        // 在实际应用中应该使用swscale进行格式转换
+        LOGW(TAG, "Frame format conversion needed but not implemented");
+    }
+    
+    // 编码帧
+    ret = avcodec_send_frame(codecContext, frame);
+    if (ret < 0) {
+        LOGE(TAG, "Error sending frame to encoder");
+        av_write_trailer(formatContext);
+        avio_closep(&formatContext->pb);
+        avcodec_close(codecContext);
+        avcodec_free_context(&codecContext);
+        avformat_free_context(formatContext);
+        return false;
+    }
+    
+    // 接收编码后的包
+    AVPacket* packet = av_packet_alloc();
+    bool frameEncoded = false;
+    
+    while (true) {
+        ret = avcodec_receive_packet(codecContext, packet);
+        if (ret == 0) {
+            // 成功编码
+            packet->stream_index = stream->index;
+            
+            // 写入文件
+            ret = av_interleaved_write_frame(formatContext, packet);
+            if (ret < 0) {
+                LOGE(TAG, "Error writing frame");
+            } else {
+                frameEncoded = true;
+            }
+            av_packet_unref(packet);
+            break;
+        } else if (ret == AVERROR(EAGAIN)) {
+            // 需要更多输入
+            break;
+        } else {
+            LOGE(TAG, "Error receiving packet from encoder: %d", ret);
+            break;
+        }
+    }
+    
+    // 写文件尾
+    av_write_trailer(formatContext);
+    
+    // 清理资源
+    av_packet_free(&packet);
+    avio_closep(&formatContext->pb);
+    avcodec_close(codecContext);
+    avcodec_free_context(&codecContext);
+    avformat_free_context(formatContext);
+    
+    LOGI(TAG, "JPEG file %s: %s", frameEncoded ? "saved successfully" : "save failed", outputPath.c_str());
+    return frameEncoded;
+}
+

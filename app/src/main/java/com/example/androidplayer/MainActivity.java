@@ -17,7 +17,9 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.SeekBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.example.androidplayer.databinding.ActivityMainBinding;
@@ -41,6 +43,12 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean shouldUpdateProgress = true;  // 控制是否应该更新进度条
     private int lastSeekProgress = -1;  // 记录最后一次用户拖拽的位置
     private float currentPlaybackSpeed = 1.0f;  // 当前播放速度
+    
+    // 预览相关
+    private Previewer previewer;
+    private FrameLayout previewContainer;
+    private SurfaceView previewSurface;
+    private TextView previewTimeText;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -70,6 +78,12 @@ public class MainActivity extends AppCompatActivity {
         };
 
         player = new Player();
+        
+        // 初始化预览器
+        previewer = new Previewer(this);
+        previewContainer = findViewById(R.id.previewContainer);
+        previewSurface = findViewById(R.id.previewSurface);
+        previewTimeText = findViewById(R.id.previewTime);
 
         // 校验文件 是否可用
         //validFileExist("/sdcard/test-tlp.mp4");
@@ -77,6 +91,14 @@ public class MainActivity extends AppCompatActivity {
 
         player.setDataSource("file:/sdcard/857852097_nb3-1-16.mp4");
         player.setDataSource("file:/sdcard/test-tlp.mp4");
+        
+        // 设置预览器的视频路径（使用最后设置的数据源）
+        String currentVideoPath = "file:/sdcard/test-tlp.mp4";
+        if (previewer.setVideoPath(currentVideoPath)) {
+            Log.i(TAG, "Previewer initialized with video: " + currentVideoPath);
+        } else {
+            Log.w(TAG, "Failed to initialize previewer with video: " + currentVideoPath);
+        }
 
         ((SurfaceView) findViewById(R.id.surfaceView)).getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -92,6 +114,25 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
 
+            }
+        });
+        
+        // 设置预览Surface回调
+        previewSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(@NonNull SurfaceHolder holder) {
+                previewer.setPreviewSurface(holder.getSurface());
+                Log.i(TAG, "Preview surface created and set to previewer");
+            }
+
+            @Override
+            public void surfaceChanged(@NonNull SurfaceHolder holder, int format, int width, int height) {
+                Log.i(TAG, "Preview surface changed: " + width + "x" + height);
+            }
+
+            @Override
+            public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
+                Log.i(TAG, "Preview surface destroyed");
             }
         });
 
@@ -135,6 +176,13 @@ public class MainActivity extends AppCompatActivity {
                     if (!progressThread.isAlive()) {
                         progressThread.start();
                         Log.i(TAG, "Progress thread started");
+                    }
+                    
+                    // 启动缩略图缓存生成
+                    double videoDuration = player.getDuration();
+                    if (videoDuration > 0) {
+                        previewer.startCacheGeneration(videoDuration);
+                        Log.i(TAG, "Started thumbnail cache generation for duration: " + videoDuration + "s");
                     }
                     
                     // 恢复播放速度（如果不是默认速度）
@@ -255,7 +303,23 @@ public class MainActivity extends AppCompatActivity {
                     // 用户拖动时记录位置，用于显示预览
                     lastSeekProgress = progress;
                     Log.i("onProgressChanged", "User dragging to: " + progress + "%");
-                    // 这里可以添加时间预览显示逻辑
+                    
+                    // 显示预览
+                    double videoDuration = player.getDuration();
+                    if (videoDuration > 0) {
+                        double targetTime = (progress / 100.0) * videoDuration;
+                        previewer.showPreviewAt(targetTime);
+                        
+                        // 更新预览时间显示
+                        int minutes = (int) (targetTime / 60);
+                        int seconds = (int) (targetTime % 60);
+                        String timeText = String.format("%02d:%02d", minutes, seconds);
+                        previewTimeText.setText(timeText);
+                        
+                        Log.d(TAG, "Showing preview at " + targetTime + "s (" + timeText + ")");
+                    }
+                    
+                    player.seekPreview((double) progress / 100.0);
                 }
             }
             
@@ -271,12 +335,20 @@ public class MainActivity extends AppCompatActivity {
                 
                 // 记录开始拖拽的位置
                 lastSeekProgress = seekBar.getProgress();
+                
+                // 显示预览容器
+                previewContainer.setVisibility(View.VISIBLE);
+                Log.i(TAG, "Preview container shown");
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
                 final int finalProgress = seekBar.getProgress();
                 Log.i("SeekBar", "User stopped dragging, seeking to: " + finalProgress + "%");
+                
+                // 隐藏预览容器
+                previewContainer.setVisibility(View.GONE);
+                Log.i(TAG, "Preview container hidden");
                 
                 try {
                     // 执行seek操作
@@ -299,6 +371,17 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         });
+    }
+    
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        
+        // 清理预览器资源
+        if (previewer != null) {
+            previewer.cleanup();
+            Log.i(TAG, "Previewer cleaned up");
+        }
     }
 
     private void setSeekBar(int progress) {
@@ -393,6 +476,13 @@ public class MainActivity extends AppCompatActivity {
                    // 设置新的视频源
                    String videoPath = "file:" + selectedFile.getAbsolutePath();
                    player.setDataSource(videoPath);
+                   
+                   // 更新预览器的视频路径
+                   if (previewer.setVideoPath(videoPath)) {
+                       Log.i(TAG, "Previewer updated with new video: " + videoPath);
+                   } else {
+                       Log.w(TAG, "Failed to update previewer with new video: " + videoPath);
+                   }
                    
                    Toast.makeText(this, "已选择: " + selectedFile.getName(), Toast.LENGTH_SHORT).show();
                })

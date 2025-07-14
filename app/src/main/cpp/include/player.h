@@ -45,6 +45,7 @@ public:
     
     // 播放位置控制
     int seek(double position);  // 跳转到指定位置(秒)，返回0表示成功，负数表示错误
+    int seekPreview(double position);  // 跳转到指定位置并预览 返回0表示成功 负数表示错误
     
     // 获取当前播放状态
     PlayerState getState() const;
@@ -59,6 +60,9 @@ public:
 
     // 播放速度控制
     int setSpeed(float speed);                          // 设置播放速度 (0.25-4.0)
+    
+    // 缩略图生成
+    bool generateThumbnail(double timeStamp, const std::string& outputPath);  // 生成指定时间戳的缩略图
 
 private:
     PlayerState currentState;    // 当前播放器状态
@@ -144,4 +148,7 @@ private:
     void updateVideoClock(int64_t pts);         // 更新视频时钟
     void updateAudioClock(int64_t pts);         // 更新音频时钟
     void updateAudioClockFromPlayback(double playback_position); // 基于播放位置更新音频时钟
+    
+    // 缩略图相关私有方法
+    bool saveFrameAsJPEG(AVFrame* frame, const std::string& outputPath);  // 保存帧为JPEG文件
 };

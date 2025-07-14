@@ -257,3 +257,57 @@ Java_com_example_androidplayer_Player_nativeClearWatermark(JNIEnv *env, jobject 
     
     return result;
 }
+extern "C"
+JNIEXPORT jint JNICALL
+Java_com_example_androidplayer_Player_nativeSeekPreview(JNIEnv *env, jobject thiz,
+                                                        jdouble position) {
+    LOGI(TAG, "nativeSeekPreview called");
+
+    Player* player = getPlayerFromJava(env, thiz);
+    if (player == nullptr) {
+        LOGE(TAG, "Player instance is null");
+        return -1;
+    }
+
+    int result = player->seekPreview(static_cast<double>(position));
+    return result;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_example_androidplayer_Previewer_generateThumbnailAt(JNIEnv *env, jobject thiz,
+                                                            jstring videoPath, jdouble timeStamp, jstring outputPath) {
+    LOGI(TAG, "generateThumbnailAt called with timeStamp: %.2f", timeStamp);
+    
+    if (videoPath == nullptr || outputPath == nullptr) {
+        LOGE(TAG, "Video path or output path is null");
+        return JNI_FALSE;
+    }
+    
+    std::string video = jstringToString(env, videoPath);
+    std::string output = jstringToString(env, outputPath);
+    LOGI(TAG, "Video path: %s, Output path: %s", video.c_str(), output.c_str());
+    
+    // 创建一个临时的Player实例来生成缩略图
+    Player* thumbnailPlayer = new Player();
+    if (thumbnailPlayer == nullptr) {
+        LOGE(TAG, "Failed to create thumbnail player");
+        return JNI_FALSE;
+    }
+    
+    // 设置数据源
+    if (thumbnailPlayer->setDataSource(video) != 0) {
+        LOGE(TAG, "Failed to set data source for thumbnail generation");
+        delete thumbnailPlayer;
+        return JNI_FALSE;
+    }
+    
+    // 生成缩略图
+    bool result = thumbnailPlayer->generateThumbnail(timeStamp, output);
+    
+    // 清理资源
+    delete thumbnailPlayer;
+    
+    LOGI(TAG, "generateThumbnailAt result: %s", result ? "true" : "false");
+    return result ? JNI_TRUE : JNI_FALSE;
+}
